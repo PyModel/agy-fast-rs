@@ -6,6 +6,9 @@ use serde_json::{Map, Value};
 
 use crate::runtime::AgyFastToolName;
 
+pub(crate) const LAZY_CALL: &str =
+    "Lazy MCP: `call_mcp_tool` (ServerName: agy-fast_fast, ToolName, Arguments).";
+
 pub(crate) const SERVER_KEYS: [&str; 6] = [
     "ServerName",
     "serverName",

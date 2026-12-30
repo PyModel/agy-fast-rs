@@ -82,6 +82,7 @@ impl Host {
         for key in [
             "GEMINI_HOME",
             "AGY_FAST_CACHE_DIR",
+            "AGY_FAST_TOOL_LOADING",
             "AGY_FAST_TELEMETRY_DIR",
             "AGY_FAST_ROUTING_REMINDERS",
             "AGY_FAST_STABLE_PREFIX_ONLY",
@@ -203,6 +204,7 @@ fn unreadable_settings_prove_nothing() -> TestResult {
     fs::write(host.cli_app().join("settings.json"), "{ not json")?;
     let reply = host.session_start(PLAN)?;
     assert!(!warns(&reply), "{reply}");
+    assert_eq!(host.reply_after_searches(PLAN)?, "{}\n");
     Ok(())
 }
 
@@ -319,5 +321,45 @@ fn the_record_names_an_exclude_entry_that_another_session_added() -> TestResult 
             .join(".gemini/cache/agy-fast/swarm-rules-state.json"),
     )?)?;
     assert_eq!(state["entries"][0]["excludeEntry"], "/GEMINI.md", "{state}");
+    Ok(())
+}
+
+#[test]
+fn lazy_discovery_respects_plan_permissions() -> TestResult {
+    let host = Host::new()?;
+    let dir = host.home.join(".gemini/cache/agy-fast");
+    fs::create_dir_all(&dir)?;
+    let settings = dir.join("config.json");
+    fs::write(
+        &settings,
+        r#"{"toolLoading":"lazy","editsFormat":"string"}"#,
+    )?;
+    let blocked = host.session_start(PLAN)?;
+    assert!(
+        !blocked.contains("ServerName") && !blocked.contains("apply_edits.edits"),
+        "{blocked}"
+    );
+    assert!(!blocked.contains("--cli"), "{blocked}");
+    host.allow(&RULES)?;
+    for prompt in [PLAN, "Review the change"] {
+        let text = host.session_start(prompt)?;
+        for field in [
+            "call_mcp_tool",
+            "ServerName",
+            "agy-fast_fast",
+            "ToolName",
+            "Arguments",
+        ] {
+            assert!(text.contains(field), "{text}");
+        }
+        if prompt == PLAN {
+            assert!(
+                !text.contains("apply_edits.edits") && !text.contains("--cli"),
+                "{text}"
+            );
+        }
+    }
+    fs::write(settings, r#"{"toolLoading":"eager"}"#)?;
+    assert!(!host.session_start("Review")?.contains("ServerName"));
     Ok(())
 }

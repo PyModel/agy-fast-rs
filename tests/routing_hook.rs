@@ -318,6 +318,23 @@ fn searches_without_matches_still_count_toward_a_reminder() -> TestResult {
         });
         hook_with(agy(&home), payload.to_string().as_bytes())
     };
+    for failure in [
+        json!({"error": "permission denied"}),
+        json!({"toolResult": {"result": {"status": "cancelled"}}}),
+        json!({"toolResponse": {"exitCode": 2}}),
+        json!({"toolResponse": {"success": false}}),
+    ] {
+        let mut payload = json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": CONV,
+            "toolCall": {"name": "run_command", "args": {"CommandLine": "rg missing src"}},
+        });
+        payload
+            .as_object_mut()
+            .ok_or("payload")?
+            .extend(failure.as_object().ok_or("failure")?.clone());
+        hook_with(agy(&home), payload.to_string().as_bytes())?;
+    }
     post_search(json!({"status": "denied"}))?;
     post_search(json!({"isError": true}))?;
     post_search(json!({"exitCode": 1}))?;

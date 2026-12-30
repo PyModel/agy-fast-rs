@@ -28,6 +28,33 @@ use super::types::{
 
 const MIN_READ_PATHS: usize = 3;
 
+// A failed planner response can be followed by a host notification echoing its error.
+// Require consecutive source indices because time filters can hide intervening steps.
+fn is_planner_error_echo(previous: &TranscriptStep, message: &TranscriptStep) -> bool {
+    let index = |step: &TranscriptStep| step.step_index.as_ref()?.as_u64();
+    let Some(next) = index(previous).and_then(|n| n.checked_add(1)) else {
+        return false;
+    };
+    if index(message) != Some(next)
+        || previous.step_type.as_deref() != Some("PLANNER_RESPONSE")
+        || previous.status.as_deref() != Some("ERROR")
+    {
+        return false;
+    }
+    let Some((attempt, detail)) = message
+        .error
+        .as_ref()
+        .and_then(Value::as_str)
+        .and_then(|s| s.strip_prefix("API error (attempt "))
+        .and_then(|s| s.split_once("): "))
+    else {
+        return false;
+    };
+    attempt.parse::<std::num::NonZeroU32>().is_ok()
+        && previous.error.as_ref().and_then(Value::as_str) == Some(detail)
+        && has_network_disconnect_error(previous.error.as_ref(), previous.content.as_ref())
+}
+
 /// Analyze one loaded session into its additive benchmark monoid plus per-turn token records.
 #[must_use]
 pub fn analyze_single_session(
@@ -209,6 +236,9 @@ fn analyze_session_inner(
             between_cache_error = true;
             if model_filter.is_none()
                 && has_network_disconnect_error(step.error.as_ref(), step.content.as_ref())
+                && !steps[..i]
+                    .last()
+                    .is_some_and(|prior| is_planner_error_echo(prior, step))
             {
                 acc.network_error_count += 1;
             }
@@ -831,4 +861,72 @@ pub(super) fn analyze_transcript_sessions_refs(sessions: &[&LoadedSession]) -> B
         .collect();
     let accs: Vec<&SessionBenchAccum> = analyzed.iter().map(|s| &s.bench).collect();
     merge_session_bench(&accs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn disconnects(steps: Vec<TranscriptStep>) -> u64 {
+        analyze_single_session(&LoadedSession::new(steps), "CLI", "test")
+            .bench
+            .network_error_count
+    }
+
+    fn failure(index: u64, kind: &str, error: &str) -> TranscriptStep {
+        TranscriptStep {
+            step_index: Some(index.into()),
+            step_type: Some(kind.into()),
+            status: Some(
+                if kind == "PLANNER_RESPONSE" {
+                    "ERROR"
+                } else {
+                    "DONE"
+                }
+                .into(),
+            ),
+            error: Some(error.into()),
+            ..TranscriptStep::default()
+        }
+    }
+
+    #[test]
+    fn disconnect_counts_one_failure_per_planner_and_host_echo() {
+        let planner = failure(41, "PLANNER_RESPONSE", "stream reading error: timed out");
+        let echo = failure(
+            42,
+            "ERROR_MESSAGE",
+            "API error (attempt 1): stream reading error: timed out",
+        );
+        assert_eq!(disconnects(vec![planner.clone(), echo.clone()]), 1);
+        assert_eq!(disconnects(vec![echo.clone()]), 1);
+        assert_eq!(
+            disconnects(vec![planner.clone(), echo.clone(), planner, echo]),
+            2
+        );
+    }
+
+    #[test]
+    fn disconnect_counts_eof_recognized_only_in_the_host_message() {
+        let planner = failure(1, "PLANNER_RESPONSE", "unexpected EOF");
+        let echo = failure(2, "ERROR_MESSAGE", "API error (attempt 1): unexpected EOF");
+        assert_eq!(disconnects(vec![planner, echo]), 1);
+    }
+
+    #[test]
+    fn disconnect_keeps_independent_messages_and_gaps() {
+        let planner = failure(41, "PLANNER_RESPONSE", "broken pipe");
+        for message in [
+            failure(
+                42,
+                "ERROR_MESSAGE",
+                "API error (attempt 1): connection reset by peer",
+            ),
+            failure(43, "ERROR_MESSAGE", "API error (attempt 1): broken pipe"),
+            failure(42, "ERROR_MESSAGE", "API error (attempt ?): broken pipe"),
+            failure(42, "ERROR_MESSAGE", "broken pipe"),
+        ] {
+            assert_eq!(disconnects(vec![planner.clone(), message]), 2);
+        }
+    }
 }
