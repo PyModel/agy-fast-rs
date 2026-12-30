@@ -53,7 +53,7 @@
   "Verifies SHA-256 with Get-FileHash before extraction, writes Windows cmd.exe SessionStart hooks, and creates managed .cmd shims.": "解压前用 Get-FileHash 校验 SHA-256，写入适用于 Windows cmd.exe 的 SessionStart 钩子，并创建受管理的 .cmd shim。",
   "Requires Rust 1.101.0+. Compiles target/release/agy-fast-mcp with --locked and installs the embedded plugin bundle.": "需要 Rust 1.101.0 或更高版本。使用 --locked 编译 target/release/agy-fast-mcp，并安装内嵌的插件包。",
   "Installs into <repo>/.agents/plugins/agy-fast without touching your global ~/.gemini profile.": "安装到 <repo>/.agents/plugins/agy-fast，不改动全局 ~/.gemini 配置。",
-  "Clones the source repo without bundling a binary (requires agy-fast-mcp on PATH; clean clones auto-convert on update). Prefer scripts/install.sh for self-contained installs with auto-updates and macOS GUI launchd PATH safety.": "仅克隆源码仓库，不打包二进制文件（要求 agy-fast-mcp 已在 PATH 中；干净的克隆在更新时会自动转换）。如需带自动更新和 macOS 图形应用 launchd PATH 兼容的自包含安装，建议改用 scripts/install.sh。",
+  "Clones the source repo without bundling a binary (requires agy-fast-mcp on PATH; eligible clean global clones convert only when a published release is available on the release channel. The main channel requires a manual update). Prefer scripts/install.sh for self-contained installs with auto-updates and macOS GUI launchd PATH safety.": "仅克隆源码仓库，不打包二进制文件（要求 agy-fast-mcp 已在 PATH 中；仅当 release 通道有已发布的版本时，符合条件的干净全局克隆才会自动转换。main 通道需要手动更新）。如需带自动更新和 macOS 图形应用 launchd PATH 兼容的自包含安装，建议改用 scripts/install.sh。",
   "Measured release metrics": "发布版实测指标",
   "Cold start (init + list, p50)": "冷启动（init + list，p50）",
   "5-query batch_search (p50)": "5 个查询的 batch_search（p50）",

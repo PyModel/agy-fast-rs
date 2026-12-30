@@ -249,17 +249,31 @@ enum Phase2Undo {
     Remove(PathBuf),
 }
 
-fn rollback_phase2(undo: Vec<Phase2Undo>) {
+fn rollback_phase2(undo: Vec<Phase2Undo>, mut error: String) -> String {
+    use std::fmt::Write as _;
+
     for step in undo.into_iter().rev() {
         match step {
             Phase2Undo::Remove(path) => {
-                let _ = fs::remove_file(path);
+                if let Err(e) = fs::remove_file(&path)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    let _ = write!(error, "; rollback failed to remove {}: {e}", path.display());
+                }
             }
             Phase2Undo::Restore { backup, target } => {
-                let _ = fs::rename(backup, target);
+                if let Err(e) = fs::rename(&backup, &target) {
+                    let _ = write!(
+                        error,
+                        "; rollback failed to restore {} from {}: {e}",
+                        target.display(),
+                        backup.display()
+                    );
+                }
             }
         }
     }
+    error
 }
 
 fn backup_existing_rule_target(
@@ -307,50 +321,41 @@ fn commit_staged_rule_temps(
     let mut written_paths = Vec::with_capacity(staged.len());
     let mut undo: Vec<Phase2Undo> = Vec::with_capacity(staged.len());
 
-    let cleanup_remaining = |from_idx: usize| {
-        for (rem_tmp, _, _) in &staged[from_idx..] {
-            let _ = fs::remove_file(rem_tmp);
-        }
-    };
-
-    for (idx, (tmp_path, dst_path, name)) in staged.iter().enumerate() {
+    for (tmp_path, dst_path, name) in staged {
         let current_backup = match lstat_safe(dst_path) {
             Some(st) if st.file_type().is_symlink() => {
-                cleanup_remaining(idx);
-                rollback_phase2(undo);
-                return Err(format!(
-                    "Refusing to overwrite symlinked staged local rule {}",
-                    dst_path.display()
+                return Err(rollback_phase2(
+                    undo,
+                    format!(
+                        "Refusing to overwrite symlinked staged local rule {}",
+                        dst_path.display()
+                    ),
                 ));
             }
             Some(st) if st.is_file() => {
                 match backup_existing_rule_target(rules_dir, dst_path, name, existing_names) {
                     Ok(pair) => Some(pair),
-                    Err(err) => {
-                        cleanup_remaining(idx);
-                        rollback_phase2(undo);
-                        return Err(err);
-                    }
+                    Err(err) => return Err(rollback_phase2(undo, err)),
                 }
             }
             _ => None,
         };
 
-        if let Err(e) = fs::rename(tmp_path, dst_path) {
-            cleanup_remaining(idx);
-            if let Some((backup, target)) = current_backup {
-                let _ = fs::rename(backup, target);
-            }
-            rollback_phase2(undo);
-            return Err(format!(
-                "Failed to replace staged local rule {}: {e}",
-                dst_path.display()
-            ));
-        }
-
+        // Include the current backup even if the replacement itself fails.
+        let is_new = current_backup.is_none();
         if let Some((backup, target)) = current_backup {
             undo.push(Phase2Undo::Restore { backup, target });
-        } else {
+        }
+        if let Err(e) = fs::rename(tmp_path, dst_path) {
+            return Err(rollback_phase2(
+                undo,
+                format!(
+                    "Failed to replace staged local rule {}: {e}",
+                    dst_path.display()
+                ),
+            ));
+        }
+        if is_new {
             undo.push(Phase2Undo::Remove(dst_path.clone()));
         }
         restored.push(name.clone());
@@ -365,12 +370,8 @@ fn commit_staged_rule_temps(
     Ok((restored, written_paths))
 }
 
-fn write_staged_rule_temp(rules_dir: &Path, file: &PreservedLocalRule) -> Result<PathBuf, String> {
-    let tmp_path = rules_dir.join(format!(
-        ".agy-refresh-{}-{}",
-        std::process::id(),
-        random_hex_bytes(8)
-    ));
+fn write_staged_rule_temp(staging: &Path, file: &PreservedLocalRule) -> Result<PathBuf, String> {
+    let tmp_path = staging.join(&file.name);
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -383,40 +384,35 @@ fn write_staged_rule_temp(rules_dir: &Path, file: &PreservedLocalRule) -> Result
         });
     }
     let mut fh = opts.open(&tmp_path).map_err(|e| {
-        format!(
-            "Failed to stage local rule {}: {e}",
-            rules_dir.join(&file.name).display()
-        )
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!(
+                "Local rule filename collision on the destination filesystem: {}",
+                file.name
+            )
+        } else {
+            format!("Failed to stage local rule {}: {e}", file.name)
+        }
     })?;
-    if let Err(e) = fh.write_all(&file.content) {
-        drop(fh);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "Failed to stage local rule {}: {e}",
-            rules_dir.join(&file.name).display()
-        ));
-    }
+    fh.write_all(&file.content)
+        .map_err(|e| format!("Failed to stage local rule {}: {e}", file.name))?;
     #[cfg(unix)]
     if file.mode != 0 {
         use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = fh.set_permissions(fs::Permissions::from_mode(file.mode & 0o777)) {
-            drop(fh);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
-                "Failed to set permissions on staged local rule {}: {e}",
-                rules_dir.join(&file.name).display()
-            ));
-        }
+        fh.set_permissions(fs::Permissions::from_mode(file.mode & 0o777))
+            .map_err(|e| {
+                format!(
+                    "Failed to set permissions on staged local rule {}: {e}",
+                    file.name
+                )
+            })?;
     }
     Ok(tmp_path)
 }
 
 /// Replaces staged `rules/*.local.md` files with `latest` after a pre-swap refresh.
 ///
-/// Writes every replacement rule to a hidden temporary file in `stage_dir/rules` before
-/// transactionally moving files into place (rolling back earlier moves on rename failure) and
-/// removing obsolete copies, so any validation, write, or rename failure leaves the previous
-/// complete staged snapshot intact on disk.
+/// Stage all names before replacing anything. On commit failure, attempt every undo
+/// and report any backups that need manual recovery.
 pub(crate) fn refresh_staged_local_rules(
     stage_dir: &Path,
     latest: &[PreservedLocalRule],
@@ -470,26 +466,29 @@ pub(crate) fn refresh_staged_local_rules(
             .map_err(|e| format!("Failed to create rules dir {}: {e}", rules_dir.display()))?;
     }
 
-    // Phase 1: write all replacement rules to hidden temporary files before mutating any existing
-    // staged copy.
-    let mut staged: Vec<(PathBuf, PathBuf, String)> = Vec::with_capacity(latest.len());
+    // Use the destination filesystem's own alias rules (including Unicode normalization).
+    // Only temporary files live here. Recovery backups must survive temporary cleanup.
+    let staging = tempfile::Builder::new()
+        .prefix(".agy-refresh-")
+        .tempdir_in(&rules_dir)
+        .map_err(|e| {
+            format!(
+                "Failed to stage local rules in {}: {e}",
+                rules_dir.display()
+            )
+        })?;
+    let mut staged = Vec::with_capacity(latest.len());
     for file in latest {
-        match write_staged_rule_temp(&rules_dir, file) {
-            Ok(tmp_path) => staged.push((tmp_path, rules_dir.join(&file.name), file.name.clone())),
-            Err(err) => {
-                for (tmp, _, _) in staged {
-                    let _ = fs::remove_file(tmp);
-                }
-                return Err(err);
-            }
-        }
+        let tmp = write_staged_rule_temp(staging.path(), file)?;
+        staged.push((tmp, rules_dir.join(&file.name), file.name.clone()));
     }
 
-    // Phase 2: transactionally move each staged temporary file into its target filename, rolling
-    // back already-replaced and newly created targets if any later rename fails.
     let (restored, written_paths) = commit_staged_rule_temps(&rules_dir, &staged, &existing_names)?;
+    staging
+        .close()
+        .map_err(|e| format!("Failed to remove local rule staging directory: {e}"))?;
 
-    // Phase 3: remove previously staged `*.local.md` files that are no longer in `latest`.
+    // Remove previously staged `*.local.md` files that are no longer in `latest`.
     for old_name in existing_names {
         if latest.iter().any(|f| f.name == old_name) {
             continue;
@@ -593,6 +592,65 @@ mod tests {
             content: body.to_vec(),
             mode: 0o644,
         }
+    }
+
+    #[test]
+    fn staged_refresh_checks_destination_names_in_both_orders()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (saved, fresh) in [("a.local.md", "A.local.md"), ("A.local.md", "a.local.md")] {
+            let stage = tempfile::TempDir::new()?;
+            let dir = stage.path().join("rules");
+            let initial = [rule(saved, b"saved")];
+            restore_local_rule_files(stage.path(), &initial)?;
+            let aliases = dir.join(fresh).try_exists()?;
+            let merged = super::merge_local_rules(&initial, vec![rule(fresh, b"fresh")]);
+            let result = refresh_staged_local_rules(stage.path(), &merged);
+            if aliases {
+                assert!(matches!(result, Err(reason) if reason.contains("collision")));
+                assert_eq!(fs::read_dir(&dir)?.count(), 1);
+                assert_eq!(
+                    fs::read_dir(&dir)?
+                        .next()
+                        .ok_or("missing original")??
+                        .file_name(),
+                    saved
+                );
+            } else {
+                result?;
+                assert_eq!(fs::read(dir.join(fresh))?, b"fresh");
+            }
+            assert_eq!(fs::read(dir.join(saved))?, b"saved");
+            let duplicate = [rule(saved, b"first"), rule(saved, b"second")];
+            assert!(refresh_staged_local_rules(stage.path(), &duplicate).is_err());
+            assert_eq!(fs::read(dir.join(saved))?, b"saved");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn staged_refresh_reports_all_failed_restores() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::TempDir::new()?;
+        let path = |name: &str| dir.path().join(name);
+        let mut undo = Vec::new();
+        for name in ["one", "two"] {
+            let backup = path(&format!("backup-{name}"));
+            fs::write(&backup, b"saved")?;
+            fs::create_dir(path(name))?;
+            undo.push(super::Phase2Undo::Restore {
+                backup,
+                target: path(name),
+            });
+        }
+        let error = String::from("replacement failed");
+        let error = super::rollback_phase2(undo, error);
+        assert!(error.starts_with("replacement failed"));
+        for name in ["one", "two"] {
+            let backup = path(&format!("backup-{name}"));
+            assert!(error.contains(&backup.display().to_string()));
+            assert!(error.contains(&path(name).display().to_string()));
+            assert_eq!(fs::read(backup)?, b"saved");
+        }
+        Ok(())
     }
 
     #[test]
