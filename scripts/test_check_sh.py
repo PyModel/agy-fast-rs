@@ -116,6 +116,20 @@ class CheckShTests(unittest.TestCase):
         text = CHECK_SH.read_text(encoding="utf-8")
         self.assertIn("scripts/check-source-size.sh", text)
 
+    def test_parse_rustc_version_handles_stable_and_prerelease(self) -> None:
+        cases = [
+            ("rustc 1.101.0 (abc123 2026-01-01)", "1.101.0"),
+            ("rustc 1.101.0-nightly (abc123 2026-01-01)", ""),
+            ("rustc 1.102.0-beta.1 (abc123 2026-01-01)", ""),
+            ("", ""),
+        ]
+        for line, expected in cases:
+            with self.subTest(line=line):
+                proc = self._run_sourced(f'parse_rustc_version "{line}"')
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.strip(), expected)
+
+
 
 if __name__ == "__main__":
     unittest.main()

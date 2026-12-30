@@ -135,7 +135,10 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
                 if gain + err <= threshold {
                     continue;
                 }
-                if err > MOVE_EPSILON * 0.1 {
+                let near_boundary = err > MOVE_EPSILON * 0.1
+                    || (gain - MOVE_EPSILON).abs() <= err
+                    || best.is_some_and(|(_, bs)| (gain - bs).abs() <= MOVE_EPSILON + err);
+                if near_boundary {
                     gain = marginal_gain(problem, &selected, j, None);
                 }
                 if gain <= MOVE_EPSILON {
@@ -164,9 +167,10 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
             let cost_i = problem.costs.get(i).copied().unwrap_or(0);
             let without_i = used.saturating_sub(cost_i);
             let mut remove_gain = marginal.get(i).copied().unwrap_or(0.0);
-            let remove_err = marginal_abs.get(i).copied().unwrap_or(0.0) * err_scale;
+            let mut remove_err = marginal_abs.get(i).copied().unwrap_or(0.0) * err_scale;
             if remove_err > MOVE_EPSILON * 0.1 {
                 remove_gain = marginal_gain(problem, &selected, i, None);
+                remove_err = 0.0;
             }
             for j in 0..k {
                 let is_sel_j = selected.get(j).copied().unwrap_or(true);
@@ -184,11 +188,20 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
                 let mut delta = -remove_gain + approx_add;
                 let add_err =
                     (marginal_abs.get(j).copied().unwrap_or(0.0) + pair_ji.abs()) * err_scale;
+                let total_err = remove_err + add_err;
                 let threshold = best_swap.map_or(MOVE_EPSILON, |(_, _, bd)| bd - MOVE_EPSILON);
-                if delta + add_err <= threshold {
+                if delta + total_err <= threshold {
                     continue;
                 }
-                if add_err > MOVE_EPSILON * 0.1 {
+                let near_boundary = total_err > MOVE_EPSILON * 0.1
+                    || (delta - MOVE_EPSILON).abs() <= total_err
+                    || best_swap
+                        .is_some_and(|(_, _, bd)| (delta - bd).abs() <= MOVE_EPSILON + total_err);
+                if near_boundary {
+                    if remove_err > 0.0 {
+                        remove_gain = marginal_gain(problem, &selected, i, None);
+                        remove_err = 0.0;
+                    }
                     let exact_add = marginal_gain(problem, &selected, j, Some(i));
                     delta = -remove_gain + exact_add;
                 }
@@ -212,7 +225,14 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
             if let Some(slot) = selected.get_mut(i) {
                 *slot = false;
             }
-            apply_remove(problem, &selected, &mut marginal, &mut marginal_abs, i);
+            apply_remove(
+                problem,
+                &selected,
+                &mut marginal,
+                &mut marginal_abs,
+                i,
+                err_scale,
+            );
             if let Some(slot) = selected.get_mut(j) {
                 *slot = true;
             }
@@ -235,7 +255,14 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
             }
             let mut gain = marginal.get(i).copied().unwrap_or(0.0);
             let err = marginal_abs.get(i).copied().unwrap_or(0.0) * err_scale;
-            if err > MOVE_EPSILON * 0.1 {
+            let threshold = best_remove.map_or(-MOVE_EPSILON, |(_, bg)| bg + MOVE_EPSILON);
+            if gain - err >= threshold {
+                continue;
+            }
+            let near_boundary = err > MOVE_EPSILON * 0.1
+                || (gain + MOVE_EPSILON).abs() <= err
+                || best_remove.is_some_and(|(_, bg)| (gain - bg).abs() <= MOVE_EPSILON + err);
+            if near_boundary {
                 gain = marginal_gain(problem, &selected, i, None);
             }
             if gain >= -MOVE_EPSILON {
@@ -256,7 +283,14 @@ pub(crate) fn solve_qubo(problem: &QuboProblem, budget: usize) -> Result<QuboSol
             if let Some(slot) = selected.get_mut(i) {
                 *slot = false;
             }
-            apply_remove(problem, &selected, &mut marginal, &mut marginal_abs, i);
+            apply_remove(
+                problem,
+                &selected,
+                &mut marginal,
+                &mut marginal_abs,
+                i,
+                err_scale,
+            );
             let cost_i = problem.costs.get(i).copied().unwrap_or(0);
             used = used.saturating_sub(cost_i);
             swaps += 1;
@@ -305,6 +339,7 @@ fn apply_remove(
     marginal: &mut [f64],
     marginal_abs: &mut [f64],
     removed: usize,
+    err_scale: f64,
 ) {
     for (c, (m, m_abs)) in marginal.iter_mut().zip(marginal_abs.iter_mut()).enumerate() {
         if c == removed {
@@ -316,13 +351,15 @@ fn apply_remove(
             .and_then(|row| row.get(removed))
             .copied()
             .unwrap_or(0.0);
-        if w.abs() > LARGE_WEIGHT_RECOMPUTE_THRESHOLD {
+        if w.abs() > LARGE_WEIGHT_RECOMPUTE_THRESHOLD
+            || (*m_abs + w.abs()) * err_scale > MOVE_EPSILON * 0.1
+        {
             let (exact, exact_abs) = recompute_marginal(problem, selected, c);
             *m = exact;
             *m_abs = exact_abs;
         } else {
             *m -= w;
-            *m_abs = (*m_abs - w.abs()).max(m.abs());
+            *m_abs += w.abs();
         }
     }
 }
@@ -652,6 +689,24 @@ mod tests {
                 want.objective
             );
         }
+        // Regression: cancellation after removing a boundary-weight item (`-16.0`) must not
+        // underestimate error or prune a tiny positive-marginal item (`1.00001e-12`).
+        let cancellation_case = QuboProblem {
+            unary: vec![1.00001e-12, 2.0, 1.9, 1.5],
+            pair: vec![
+                vec![0.0, -16.0, 0.0, 0.0],
+                vec![-16.0, 0.0, 0.0, 0.0],
+                vec![0.0, 0.0, 0.0, 0.8],
+                vec![0.0, 0.0, 0.8, 0.0],
+            ],
+            costs: vec![2, 4, 4, 4],
+        };
+        let fast_cancel = solve_qubo(&cancellation_case, 10)?;
+        let ref_cancel = solve_qubo_reference(&cancellation_case, 10)?;
+        assert_eq!(fast_cancel.selected, ref_cancel.selected);
+        assert_eq!(fast_cancel.swaps, ref_cancel.swaps);
+        assert!((fast_cancel.objective - ref_cancel.objective).abs() <= 1e-12);
+
         Ok(())
     }
 }

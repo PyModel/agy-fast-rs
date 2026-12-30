@@ -235,14 +235,17 @@ pub(crate) fn scrub_secrets(raw: &str) -> Cow<'_, str> {
                 if !matches.matched_any() {
                     return Cow::Borrowed(raw);
                 }
-                // `URL_USERINFO_RE` can expand a 7-byte `a://:b@` value to 15 bytes
+                // A PEM marker inside URL userinfo contains whitespace so `URL_USERINFO_PRECHECK`
+                // misses it until `redact_private_keys` collapses it to `[REDACTED_PRIVATE_KEY]`.
+                // `URL_USERINFO_RE` can also expand a 7-byte `a://:b@` value to 15 bytes
                 // (`a://[REDACTED]@`), which crosses the `{8,}` threshold of KV/prefixed/env
-                // rules, so run those passes whenever URL userinfo matched.
-                let url = matches.matched(3);
+                // rules, so propagate `keys -> url -> kv_prefixed/env`.
+                let keys = matches.matched(2);
+                let url = matches.matched(3) || keys;
                 (
                     matches.matched(0),
                     matches.matched(1),
-                    matches.matched(2),
+                    keys,
                     url,
                     matches.matched(4) || url,
                     matches.matched(5) || url,

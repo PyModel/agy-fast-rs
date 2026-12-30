@@ -43,6 +43,13 @@ parse_toolchain_channel() {
   ' "$toolchain_toml"
 }
 
+parse_rustc_version() {
+  local version_line="${1:-}"
+  if [[ "$version_line" =~ ^rustc[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+)([[:space:]]|$) ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+  fi
+}
+
 normalize_rust_version() {
   local ver="$1"
   if [[ "$ver" =~ ^[0-9]+\.[0-9]+$ ]]; then
@@ -168,7 +175,7 @@ main() {
     exit 1
   fi
   MSRV_TOOLCHAIN="$(normalize_rust_version "$MSRV_RAW")"
-  ACTIVE_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$(parse_toolchain_channel rust-toolchain.toml)}"
+  ACTIVE_TOOLCHAIN="$(parse_rustc_version "$(rustc --version 2>/dev/null || true)")"
   MSRV_DIR="target/msrv-${MSRV_RAW}"
   TIMEOUT_BIN=""
   ERROR_REPORTED=0

@@ -466,3 +466,18 @@ fn sanitize_diagnostic_summary_scrubs_extended_paths_and_is_idempotent() {
         assert_eq!(sanitize_diagnostic_summary(preserved), preserved);
     }
 }
+
+#[test]
+fn scrub_secrets_redacts_url_userinfo_containing_pem_marker() {
+    let single_line = "https://alice:-----BEGIN PRIVATE KEY-----@example.com/path";
+    assert_eq!(
+        scrub_secrets(single_line),
+        "https://[REDACTED]@example.com/path"
+    );
+
+    let multi_line = "https://alice:-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\n-----END PRIVATE KEY-----@example.com/path";
+    assert_eq!(
+        scrub_secrets(multi_line),
+        "https://[REDACTED]@example.com/path"
+    );
+}
