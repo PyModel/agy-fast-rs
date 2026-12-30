@@ -316,7 +316,8 @@ fn commit_staged_rule_temps(
     rules_dir: &Path,
     staged: &[(PathBuf, PathBuf, String)],
     existing_names: &[String],
-) -> Result<(Vec<String>, Vec<PathBuf>), String> {
+    staging: tempfile::TempDir,
+) -> Result<Vec<String>, String> {
     let mut restored = Vec::with_capacity(staged.len());
     let mut written_paths = Vec::with_capacity(staged.len());
     let mut undo: Vec<Phase2Undo> = Vec::with_capacity(staged.len());
@@ -362,12 +363,53 @@ fn commit_staged_rule_temps(
         written_paths.push(dst_path.clone());
     }
 
+    // Remove previously staged `*.local.md` files that are no longer in `latest`.
+    for old_name in existing_names {
+        if restored.contains(old_name) {
+            continue;
+        }
+        let old_path = rules_dir.join(old_name);
+        // Every newly staged file was created with `create_new(true)`. Checking platform file
+        // identity (`(dev, ino)` on Unix; canonical on-disk path via `GetFinalPathNameByHandleW`
+        // on Windows) protects newly written rules on case-insensitive volumes while still
+        // removing obsolete case-variant files on case-sensitive directories.
+        if is_same_file_as_any(&old_path, &written_paths) {
+            continue;
+        }
+        match fs::symlink_metadata(&old_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(meta) if meta.is_file() || meta.is_symlink() => {}
+            result => {
+                let reason = result
+                    .err()
+                    .map_or_else(|| "unexpected file type".to_owned(), |e| e.to_string());
+                return Err(rollback_phase2(
+                    undo,
+                    format!(
+                        "Failed to remove obsolete staged local rule {}: {reason}",
+                        old_path.display()
+                    ),
+                ));
+            }
+        }
+        match backup_existing_rule_target(rules_dir, &old_path, old_name, existing_names) {
+            Ok((backup, target)) => undo.push(Phase2Undo::Restore { backup, target }),
+            Err(err) => return Err(rollback_phase2(undo, err)),
+        }
+    }
+    if let Err(e) = staging.close() {
+        return Err(rollback_phase2(
+            undo,
+            format!("Failed to remove local rule staging directory: {e}"),
+        ));
+    }
+
     for step in undo {
         if let Phase2Undo::Restore { backup, .. } = step {
             let _ = fs::remove_file(backup);
         }
     }
-    Ok((restored, written_paths))
+    Ok(restored)
 }
 
 fn write_staged_rule_temp(staging: &Path, file: &PreservedLocalRule) -> Result<PathBuf, String> {
@@ -483,34 +525,7 @@ pub(crate) fn refresh_staged_local_rules(
         staged.push((tmp, rules_dir.join(&file.name), file.name.clone()));
     }
 
-    let (restored, written_paths) = commit_staged_rule_temps(&rules_dir, &staged, &existing_names)?;
-    staging
-        .close()
-        .map_err(|e| format!("Failed to remove local rule staging directory: {e}"))?;
-
-    // Remove previously staged `*.local.md` files that are no longer in `latest`.
-    for old_name in existing_names {
-        if latest.iter().any(|f| f.name == old_name) {
-            continue;
-        }
-        let old_path = rules_dir.join(&old_name);
-        // Every newly staged file was created with `create_new(true)`. Checking platform file
-        // identity (`(dev, ino)` on Unix; canonical on-disk path via `GetFinalPathNameByHandleW`
-        // on Windows) protects newly written rules on case-insensitive volumes while still
-        // removing obsolete case-variant files on case-sensitive directories.
-        if is_same_file_as_any(&old_path, &written_paths) {
-            continue;
-        }
-        if let Err(e) = fs::remove_file(&old_path)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(format!(
-                "Failed to remove obsolete staged local rule {}: {e}",
-                old_path.display()
-            ));
-        }
-    }
-    Ok(restored)
+    commit_staged_rule_temps(&rules_dir, &staged, &existing_names, staging)
 }
 
 pub fn restore_local_rule_files(
@@ -592,6 +607,31 @@ mod tests {
             content: body.to_vec(),
             mode: 0o644,
         }
+    }
+
+    #[test]
+    fn failed_obsolete_removal_undoes_replacements_and_additions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let stage = tempfile::tempdir()?;
+        let dir = stage.path().join("rules");
+        restore_local_rule_files(
+            stage.path(),
+            &[
+                rule("A.local.md", b"saved"),
+                rule("B.local.md", b"obsolete"),
+            ],
+        )?;
+        fs::create_dir(dir.join("C.local.md"))?;
+        let latest = [
+            rule("A.local.md", b"replacement"),
+            rule("new.local.md", b"new"),
+        ];
+        assert!(refresh_staged_local_rules(stage.path(), &latest).is_err());
+        assert_eq!(fs::read(dir.join("A.local.md"))?, b"saved");
+        assert_eq!(fs::read(dir.join("B.local.md"))?, b"obsolete");
+        assert!(dir.join("C.local.md").is_dir());
+        assert_eq!(fs::read_dir(&dir)?.count(), 3);
+        Ok(())
     }
 
     #[test]
