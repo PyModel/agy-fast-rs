@@ -15,7 +15,8 @@ use super::types::{
     BenchmarkMetrics, CacheMissAttribution, SessionKind, UsageSplitBucket, UsageSplitByKind,
     UsageSplitMetrics, non_neg_f64_to_u64, u64_to_f64,
 };
-use crate::utils::telemetry::{model_matches_filter, parse_model_id, scrub_secrets};
+use crate::utils::telemetry::attribution::model_matches_canonical;
+use crate::utils::telemetry::{canonical_model_label, parse_model_id, scrub_secrets};
 
 pub const AGY_FAST_TOOL_ORDER: [&str; 5] = [
     "batch_search",
@@ -411,407 +412,394 @@ fn short_path_id(path: &Path, prefix: &str) -> String {
     format!("{prefix}-{digest}")
 }
 
-/// Fold per-session accumulators in slice order into exact [`BenchmarkMetrics`].
-#[must_use]
-pub fn merge_session_bench(items: &[&SessionBenchAccum]) -> BenchmarkMetrics {
-    let mut valid_sessions = 0u64;
-    let mut main_sessions = 0u64;
-    let mut subagent_sessions = 0u64;
-    let mut sessions_with_agy_fast = 0u64;
-    let mut sessions_with_snapshot = 0u64;
-    let mut llm_turns = 0u64;
-    let mut tool_turns = 0u64;
-    let mut single_tool_turns = 0u64;
-    let mut total_tool_calls = 0u64;
-    let mut total_logical_ops = 0u64;
-    let mut agy_fast_logical_ops = 0u64;
-    let mut consecutive_single_chains_extra_turns = 0u64;
-    let mut active_time_sec = 0.0f64;
-    let mut llm_time_sec = 0.0f64;
-    let mut stream_wait_sec = 0.0f64;
-    let mut tool_exec_time_sec = 0.0f64;
-    let mut total_input_tokens = 0u64;
-    let mut total_cache_read_tokens = 0u64;
-    let mut total_output_tokens = 0u64;
-    let mut total_estimated_thinking_tokens = 0u64;
-    let mut timed_output_tokens = 0.0f64;
-    let mut edit_file_calls = 0u64;
-    let mut redundant_same_turn_edit_file_calls = 0u64;
-    let mut run_command_calls = 0u64;
-    let mut readonly_search_run_command_calls = 0u64;
-    let mut agy_fast_counts = [0u64; 5];
-    let mut session_fast_calls_sum = 0u64;
-    let mut agy_eager_calls = 0u64;
-    let mut agy_lazy_calls = 0u64;
-    let mut agy_cli_calls = 0u64;
-    let mut run_checks_full_mode_calls = 0u64;
-    let mut run_checks_full_mode_build_test_calls = 0u64;
-    let mut run_checks_full_mode_readonly_calls = 0u64;
-    let mut run_checks_single_command_calls = 0u64;
-    let mut agy_spill_calls = 0u64;
-    let mut mcp_spill_calls = 0u64;
-    let mut agy_truncated_calls = 0u64;
-    let mut agy_max_results_capped_calls = 0u64;
-    let mut agy_error_calls = 0u64;
-    let mut agy_verify_failed_calls = 0u64;
-    let mut agy_unpaired_result_calls = 0u64;
-    let mut agy_corrupted_arg_calls = 0u64;
-    let mut agy_corrupted_arg_wasted_sec = 0.0f64;
-    let mut agy_corrupted_arg_wasted_out_tokens = 0u64;
-    let mut agy_corrupted_arg_last_ms: Option<i64> = None;
-    let mut swarm_worker_sessions = 0u64;
-    let mut swarm_worker_sessions_with_agy_fast = 0u64;
-    let mut multi_mcp_turns = 0u64;
-    let mut multi_same_mcp_turns = 0u64;
-    let mut multi_diff_mcp_turns = 0u64;
-    let mut multi_run_command_turns = 0u64;
-    let mut multi_file_read_turns = 0u64;
-    let mut media_loaded_count = 0u64;
-    let mut user_media_count = 0u64;
-    let mut tool_media_count = 0u64;
-    let mut multimodal_high_ctx_turns = 0u64;
-    let mut multimodal_high_ctx_user_only_turns = 0u64;
-    let mut multimodal_high_ctx_tool_turns = 0u64;
-    let mut context_sum = 0.0f64;
-    let mut context_count = 0u64;
-    let mut first_turn_context_samples: Vec<f64> = Vec::new();
-    let mut over150k_count = 0u64;
-    let mut over300k_count = 0u64;
-    let mut thinking_measured_turns = 0u64;
-    let mut empty_thinking_summary_turns = 0u64;
-    let mut empty_summary_with_hidden200_turns = 0u64;
-    let mut estimated_thinking_samples: Vec<f64> = Vec::new();
-    let mut solo_ui_progress_turns = 0u64;
-    let mut cache_hit_sum = 0.0f64;
-    let mut cache_hit_count = 0u64;
-    let mut turn_gaps_total = 0u64;
-    let mut turn_gaps_over60s = 0u64;
-    let mut long_sse60s_turns = 0u64;
-    let mut long_sse120s_turns = 0u64;
-    let mut network_error_count = 0u64;
-    let mut cache_miss = CacheMissAttribution::default();
+#[derive(Default)]
+struct BenchFold {
+    acc: SessionBenchAccum,
+    valid_sessions: u64,
+    main_sessions: u64,
+    subagent_sessions: u64,
+    sessions_with_agy_fast: u64,
+    sessions_with_snapshot: u64,
+    swarm_worker_sessions: u64,
+    swarm_worker_sessions_with_agy_fast: u64,
+    first_turn_context_samples: Vec<f64>,
+    first_turn_context_sum: f64,
+    estimated_thinking_sum: f64,
+}
 
-    for acc in items {
-        llm_turns = llm_turns.saturating_add(acc.llm_turns);
-        tool_turns = tool_turns.saturating_add(acc.tool_turns);
-        single_tool_turns = single_tool_turns.saturating_add(acc.single_tool_turns);
-        total_tool_calls = total_tool_calls.saturating_add(acc.total_tool_calls);
-        total_logical_ops = total_logical_ops.saturating_add(acc.total_logical_ops);
-        agy_fast_logical_ops = agy_fast_logical_ops.saturating_add(acc.agy_fast_logical_ops);
-        consecutive_single_chains_extra_turns = consecutive_single_chains_extra_turns
-            .saturating_add(acc.consecutive_single_chains_extra_turns);
-        active_time_sec += acc.active_time_sec;
-        llm_time_sec += acc.llm_time_sec;
-        stream_wait_sec += acc.stream_wait_sec;
-        tool_exec_time_sec += acc.tool_exec_time_sec;
-        total_input_tokens = total_input_tokens.saturating_add(acc.total_input_tokens);
-        total_cache_read_tokens =
-            total_cache_read_tokens.saturating_add(acc.total_cache_read_tokens);
-        total_output_tokens = total_output_tokens.saturating_add(acc.total_output_tokens);
-        total_estimated_thinking_tokens =
-            total_estimated_thinking_tokens.saturating_add(acc.total_estimated_thinking_tokens);
-        timed_output_tokens += acc.timed_output_tokens;
-        edit_file_calls = edit_file_calls.saturating_add(acc.edit_file_calls);
-        redundant_same_turn_edit_file_calls = redundant_same_turn_edit_file_calls
-            .saturating_add(acc.redundant_same_turn_edit_file_calls);
-        run_command_calls = run_command_calls.saturating_add(acc.run_command_calls);
-        readonly_search_run_command_calls =
-            readonly_search_run_command_calls.saturating_add(acc.readonly_search_run_command_calls);
-        for (dst, src) in agy_fast_counts.iter_mut().zip(acc.agy_fast_tool_calls) {
+macro_rules! sat_add_fields {
+    ($dst:expr, $src:expr; $($field:ident),+ $(,)?) => {
+        $( $dst.$field = $dst.$field.saturating_add($src.$field); )+
+    };
+}
+
+impl BenchFold {
+    fn add_common(&mut self, other: &SessionBenchAccum) {
+        let a = &mut self.acc;
+        sat_add_fields! {
+            a, other;
+            llm_turns, tool_turns, single_tool_turns, total_tool_calls, total_logical_ops,
+            agy_fast_logical_ops, consecutive_single_chains_extra_turns, total_input_tokens,
+            total_cache_read_tokens, total_output_tokens, total_estimated_thinking_tokens,
+            edit_file_calls, redundant_same_turn_edit_file_calls, run_command_calls,
+            readonly_search_run_command_calls, session_fast_calls, agy_eager_calls,
+            agy_lazy_calls, agy_cli_calls, run_checks_full_mode_calls,
+            run_checks_full_mode_build_test_calls, run_checks_full_mode_readonly_calls,
+            run_checks_single_command_calls, agy_spill_calls, mcp_spill_calls,
+            agy_truncated_calls, agy_max_results_capped_calls, agy_error_calls,
+            agy_verify_failed_calls, agy_unpaired_result_calls, agy_corrupted_arg_calls,
+            agy_corrupted_arg_wasted_out_tokens, multi_mcp_turns, multi_same_mcp_turns,
+            multi_diff_mcp_turns, multi_run_command_turns, multi_file_read_turns,
+            multimodal_high_ctx_turns, multimodal_high_ctx_user_only_turns,
+            multimodal_high_ctx_tool_turns, context_count, over150k_count, over300k_count,
+            thinking_measured_turns, empty_thinking_summary_turns,
+            empty_summary_with_hidden200_turns, solo_ui_progress_turns, cache_hit_count,
+            turn_gaps_total, turn_gaps_over60s, long_sse60s_turns, long_sse120s_turns,
+            network_error_count,
+        }
+        a.active_time_sec += other.active_time_sec;
+        a.llm_time_sec += other.llm_time_sec;
+        a.stream_wait_sec += other.stream_wait_sec;
+        a.tool_exec_time_sec += other.tool_exec_time_sec;
+        a.timed_output_tokens += other.timed_output_tokens;
+        a.agy_corrupted_arg_wasted_sec += other.agy_corrupted_arg_wasted_sec;
+        a.context_sum += other.context_sum;
+        a.cache_hit_sum += other.cache_hit_sum;
+        a.agy_corrupted_arg_last_ms = a
+            .agy_corrupted_arg_last_ms
+            .max(other.agy_corrupted_arg_last_ms);
+        for (dst, src) in a
+            .agy_fast_tool_calls
+            .iter_mut()
+            .zip(other.agy_fast_tool_calls)
+        {
             *dst = dst.saturating_add(src);
         }
-        session_fast_calls_sum = session_fast_calls_sum.saturating_add(acc.session_fast_calls);
-        agy_eager_calls = agy_eager_calls.saturating_add(acc.agy_eager_calls);
-        agy_lazy_calls = agy_lazy_calls.saturating_add(acc.agy_lazy_calls);
-        agy_cli_calls = agy_cli_calls.saturating_add(acc.agy_cli_calls);
-        run_checks_full_mode_calls =
-            run_checks_full_mode_calls.saturating_add(acc.run_checks_full_mode_calls);
-        run_checks_full_mode_build_test_calls = run_checks_full_mode_build_test_calls
-            .saturating_add(acc.run_checks_full_mode_build_test_calls);
-        run_checks_full_mode_readonly_calls = run_checks_full_mode_readonly_calls
-            .saturating_add(acc.run_checks_full_mode_readonly_calls);
-        run_checks_single_command_calls =
-            run_checks_single_command_calls.saturating_add(acc.run_checks_single_command_calls);
-        agy_spill_calls = agy_spill_calls.saturating_add(acc.agy_spill_calls);
-        mcp_spill_calls = mcp_spill_calls.saturating_add(acc.mcp_spill_calls);
-        agy_truncated_calls = agy_truncated_calls.saturating_add(acc.agy_truncated_calls);
-        agy_max_results_capped_calls =
-            agy_max_results_capped_calls.saturating_add(acc.agy_max_results_capped_calls);
-        agy_error_calls = agy_error_calls.saturating_add(acc.agy_error_calls);
-        agy_verify_failed_calls =
-            agy_verify_failed_calls.saturating_add(acc.agy_verify_failed_calls);
-        agy_unpaired_result_calls =
-            agy_unpaired_result_calls.saturating_add(acc.agy_unpaired_result_calls);
-        agy_corrupted_arg_calls =
-            agy_corrupted_arg_calls.saturating_add(acc.agy_corrupted_arg_calls);
-        agy_corrupted_arg_wasted_sec += acc.agy_corrupted_arg_wasted_sec;
-        agy_corrupted_arg_wasted_out_tokens = agy_corrupted_arg_wasted_out_tokens
-            .saturating_add(acc.agy_corrupted_arg_wasted_out_tokens);
-        agy_corrupted_arg_last_ms = agy_corrupted_arg_last_ms.max(acc.agy_corrupted_arg_last_ms);
-        multi_mcp_turns = multi_mcp_turns.saturating_add(acc.multi_mcp_turns);
-        multi_same_mcp_turns = multi_same_mcp_turns.saturating_add(acc.multi_same_mcp_turns);
-        multi_diff_mcp_turns = multi_diff_mcp_turns.saturating_add(acc.multi_diff_mcp_turns);
-        multi_run_command_turns =
-            multi_run_command_turns.saturating_add(acc.multi_run_command_turns);
-        multi_file_read_turns = multi_file_read_turns.saturating_add(acc.multi_file_read_turns);
-        multimodal_high_ctx_turns =
-            multimodal_high_ctx_turns.saturating_add(acc.multimodal_high_ctx_turns);
-        multimodal_high_ctx_user_only_turns = multimodal_high_ctx_user_only_turns
-            .saturating_add(acc.multimodal_high_ctx_user_only_turns);
-        multimodal_high_ctx_tool_turns =
-            multimodal_high_ctx_tool_turns.saturating_add(acc.multimodal_high_ctx_tool_turns);
-        context_sum += acc.context_sum;
-        context_count = context_count.saturating_add(acc.context_count);
-        if let Some(first_ctx) = acc.first_turn_context {
-            first_turn_context_samples.push(first_ctx);
+        sat_add_fields! {
+            a.cache_miss, other.cache_miss;
+            total, plan_mode_switch, model_switch, orchestrator_handoff, manual_model_switch,
+            error_retry, active_slow_gap, idle_or_wait_gap, async_wakeup_fast,
+            fast_replica_or_prefix_miss, compaction_resets, context_dilution_turns,
+            sustained_collapse_runs, sustained_collapse_turns,
         }
-        over150k_count = over150k_count.saturating_add(acc.over150k_count);
-        over300k_count = over300k_count.saturating_add(acc.over300k_count);
-        thinking_measured_turns =
-            thinking_measured_turns.saturating_add(acc.thinking_measured_turns);
-        empty_thinking_summary_turns =
-            empty_thinking_summary_turns.saturating_add(acc.empty_thinking_summary_turns);
-        empty_summary_with_hidden200_turns = empty_summary_with_hidden200_turns
-            .saturating_add(acc.empty_summary_with_hidden200_turns);
-        estimated_thinking_samples.extend_from_slice(&acc.estimated_thinking_samples);
-        solo_ui_progress_turns = solo_ui_progress_turns.saturating_add(acc.solo_ui_progress_turns);
-        cache_hit_sum += acc.cache_hit_sum;
-        cache_hit_count = cache_hit_count.saturating_add(acc.cache_hit_count);
-        turn_gaps_total = turn_gaps_total.saturating_add(acc.turn_gaps_total);
-        turn_gaps_over60s = turn_gaps_over60s.saturating_add(acc.turn_gaps_over60s);
-        long_sse60s_turns = long_sse60s_turns.saturating_add(acc.long_sse60s_turns);
-        long_sse120s_turns = long_sse120s_turns.saturating_add(acc.long_sse120s_turns);
-        network_error_count = network_error_count.saturating_add(acc.network_error_count);
-
-        cache_miss.total = cache_miss.total.saturating_add(acc.cache_miss.total);
-        cache_miss.plan_mode_switch = cache_miss
-            .plan_mode_switch
-            .saturating_add(acc.cache_miss.plan_mode_switch);
-        cache_miss.model_switch = cache_miss
-            .model_switch
-            .saturating_add(acc.cache_miss.model_switch);
-        cache_miss.orchestrator_handoff = cache_miss
-            .orchestrator_handoff
-            .saturating_add(acc.cache_miss.orchestrator_handoff);
-        cache_miss.manual_model_switch = cache_miss
-            .manual_model_switch
-            .saturating_add(acc.cache_miss.manual_model_switch);
-        cache_miss.error_retry = cache_miss
-            .error_retry
-            .saturating_add(acc.cache_miss.error_retry);
-        cache_miss.active_slow_gap = cache_miss
-            .active_slow_gap
-            .saturating_add(acc.cache_miss.active_slow_gap);
-        cache_miss.idle_or_wait_gap = cache_miss
-            .idle_or_wait_gap
-            .saturating_add(acc.cache_miss.idle_or_wait_gap);
-        cache_miss.async_wakeup_fast = cache_miss
-            .async_wakeup_fast
-            .saturating_add(acc.cache_miss.async_wakeup_fast);
-        cache_miss.fast_replica_or_prefix_miss = cache_miss
-            .fast_replica_or_prefix_miss
-            .saturating_add(acc.cache_miss.fast_replica_or_prefix_miss);
-        cache_miss.compaction_resets = cache_miss
-            .compaction_resets
-            .saturating_add(acc.cache_miss.compaction_resets);
-        cache_miss.context_dilution_turns = cache_miss
-            .context_dilution_turns
-            .saturating_add(acc.cache_miss.context_dilution_turns);
-        cache_miss.sustained_collapse_runs = cache_miss
-            .sustained_collapse_runs
-            .saturating_add(acc.cache_miss.sustained_collapse_runs);
-        cache_miss.sustained_collapse_turns = cache_miss
-            .sustained_collapse_turns
-            .saturating_add(acc.cache_miss.sustained_collapse_turns);
-        cache_miss.max_consecutive_misses = cache_miss
+        a.cache_miss.max_consecutive_misses = a
+            .cache_miss
             .max_consecutive_misses
-            .max(acc.cache_miss.max_consecutive_misses);
+            .max(other.cache_miss.max_consecutive_misses);
+    }
 
+    fn add_session(&mut self, acc: &SessionBenchAccum) {
+        self.add_common(acc);
+        if let Some(first_ctx) = acc.first_turn_context {
+            self.first_turn_context_samples.push(first_ctx);
+            self.first_turn_context_sum += first_ctx;
+        }
+        for &v in &acc.estimated_thinking_samples {
+            self.estimated_thinking_sum += v;
+        }
+        self.acc
+            .estimated_thinking_samples
+            .extend_from_slice(&acc.estimated_thinking_samples);
         if acc.has_planner {
-            valid_sessions += 1;
-            media_loaded_count = media_loaded_count.saturating_add(acc.media_loaded_count);
-            user_media_count = user_media_count.saturating_add(acc.user_media_count);
-            tool_media_count = tool_media_count.saturating_add(acc.tool_media_count);
+            self.valid_sessions += 1;
+            sat_add_fields! {
+                self.acc, acc;
+                media_loaded_count, user_media_count, tool_media_count
+            }
             if acc.session_fast_calls > 0 {
-                sessions_with_agy_fast += 1;
+                self.sessions_with_agy_fast += 1;
             }
             if acc.has_startup_snapshot {
-                sessions_with_snapshot += 1;
+                self.sessions_with_snapshot += 1;
             }
             match acc.kind {
                 SessionKind::Swarm => {
-                    swarm_worker_sessions += 1;
+                    self.swarm_worker_sessions += 1;
                     if acc.session_fast_calls > 0 {
-                        swarm_worker_sessions_with_agy_fast += 1;
+                        self.swarm_worker_sessions_with_agy_fast += 1;
                     }
                 }
-                SessionKind::Subagent => subagent_sessions += 1,
-                SessionKind::Main => main_sessions += 1,
+                SessionKind::Subagent => self.subagent_sessions += 1,
+                SessionKind::Main => self.main_sessions += 1,
             }
         }
     }
 
-    let mut agy_fast_tool_calls: IndexMap<String, u64> = IndexMap::new();
-    let mut fast_total = 0u64;
-    for (key, cnt) in AGY_FAST_TOOL_ORDER.iter().zip(agy_fast_counts) {
-        agy_fast_tool_calls.insert((*key).to_owned(), cnt);
-        fast_total = fast_total.saturating_add(cnt);
+    fn add_fold_scalars(&mut self, other: &Self) {
+        self.add_common(&other.acc);
+        sat_add_fields! {
+            self, other;
+            valid_sessions, main_sessions, subagent_sessions, sessions_with_agy_fast,
+            sessions_with_snapshot, swarm_worker_sessions, swarm_worker_sessions_with_agy_fast,
+        }
+        sat_add_fields! {
+            self.acc, other.acc;
+            media_loaded_count, user_media_count, tool_media_count,
+        }
+        self.first_turn_context_sum += other.first_turn_context_sum;
+        self.estimated_thinking_sum += other.estimated_thinking_sum;
     }
 
-    let first_turn_context_avg_tokens = if first_turn_context_samples.is_empty() {
-        0
-    } else {
-        let sum: f64 = first_turn_context_samples.iter().sum();
-        let len = u64_to_f64(u64::try_from(first_turn_context_samples.len()).unwrap_or(1));
-        non_neg_f64_to_u64(sum / len)
-    };
-    let first_turn_context_median_tokens =
-        non_neg_f64_to_u64(median_of(&first_turn_context_samples));
-    let estimated_thinking_median_tokens =
-        non_neg_f64_to_u64(median_of(&estimated_thinking_samples));
-    let estimated_thinking_mean_tokens = if estimated_thinking_samples.is_empty() {
-        0
-    } else {
-        let sum: f64 = estimated_thinking_samples.iter().sum();
-        let len = u64_to_f64(u64::try_from(estimated_thinking_samples.len()).unwrap_or(1));
-        non_neg_f64_to_u64(sum / len)
-    };
+    fn sort_samples(&mut self) {
+        self.first_turn_context_samples
+            .sort_unstable_by(f64::total_cmp);
+        self.acc
+            .estimated_thinking_samples
+            .sort_unstable_by(f64::total_cmp);
+    }
 
-    BenchmarkMetrics {
-        sessions: valid_sessions,
-        main_sessions,
-        subagent_sessions,
-        sessions_with_agy_fast,
-        sessions_with_snapshot,
-        llm_turns,
-        tool_turns,
-        total_tool_calls,
-        total_logical_ops,
-        agy_fast_logical_ops,
-        avg_agy_fast_packing: {
-            let fast_denom = fast_total.max(session_fast_calls_sum);
-            if fast_denom > 0 {
-                round2(u64_to_f64(agy_fast_logical_ops) / u64_to_f64(fast_denom))
+    fn to_metrics(
+        &self,
+        first_ctx_len: usize,
+        first_ctx_median: f64,
+        thinking_len: usize,
+        thinking_median: f64,
+    ) -> BenchmarkMetrics {
+        let a = &self.acc;
+        let mut agy_fast_tool_calls: IndexMap<String, u64> = IndexMap::new();
+        let mut fast_total = 0u64;
+        for (key, cnt) in AGY_FAST_TOOL_ORDER.iter().zip(a.agy_fast_tool_calls) {
+            agy_fast_tool_calls.insert((*key).to_owned(), cnt);
+            fast_total = fast_total.saturating_add(cnt);
+        }
+        let avg_u64 = |sum: f64, count: usize| {
+            if count == 0 {
+                0
+            } else {
+                non_neg_f64_to_u64(sum / u64_to_f64(u64::try_from(count).unwrap_or(1)))
+            }
+        };
+        let ratio = |num: u64, den: u64| {
+            if den > 0 {
+                u64_to_f64(num) / u64_to_f64(den)
             } else {
                 0.0
             }
-        },
-        turns_per_10_logical_ops: if total_logical_ops > 0 {
-            round2((u64_to_f64(llm_turns) / u64_to_f64(total_logical_ops)) * 10.0)
-        } else {
-            0.0
-        },
-        single_tool_turn_ratio: if tool_turns > 0 {
-            u64_to_f64(single_tool_turns) / u64_to_f64(tool_turns)
-        } else {
-            0.0
-        },
-        consecutive_single_chains_extra_turns,
-        active_time_sec: round2(active_time_sec),
-        llm_time_sec: round2(llm_time_sec),
-        stream_wait_sec: round2(stream_wait_sec),
-        tool_exec_time_sec: round2(tool_exec_time_sec),
-        total_input_tokens,
-        total_cache_read_tokens,
-        total_output_tokens,
-        total_estimated_thinking_tokens,
-        effective_tps: if active_time_sec > 0.0 {
-            round2(timed_output_tokens / active_time_sec)
-        } else {
-            0.0
-        },
-        edit_file_calls,
-        redundant_same_turn_edit_file_calls,
-        run_command_calls,
-        readonly_search_run_command_calls,
-        agy_fast_tool_calls,
-        agy_eager_calls,
-        agy_lazy_calls,
-        agy_cli_calls,
-        run_checks_full_mode_calls,
-        run_checks_full_mode_build_test_calls,
-        run_checks_full_mode_readonly_calls,
-        run_checks_single_command_calls,
-        mcp_spill_calls,
-        agy_spill_calls,
-        agy_truncated_calls,
-        agy_max_results_capped_calls,
-        agy_error_calls,
-        agy_verify_failed_calls,
-        agy_unpaired_result_calls,
-        agy_corrupted_arg_calls,
-        agy_corrupted_arg_wasted_sec: round2(agy_corrupted_arg_wasted_sec),
-        agy_corrupted_arg_wasted_out_tokens,
-        agy_corrupted_arg_last_ms,
-        swarm_worker_sessions,
-        swarm_worker_sessions_with_agy_fast,
-        multi_mcp_turns,
-        multi_same_mcp_turns,
-        multi_diff_mcp_turns,
-        multi_run_command_turns,
-        multi_file_read_turns,
-        media_loaded_count,
-        user_media_count,
-        tool_media_count,
-        multimodal_high_ctx_turns,
-        multimodal_high_ctx_user_only_turns,
-        multimodal_high_ctx_tool_turns,
-        avg_context_tokens: if context_count > 0 {
-            non_neg_f64_to_u64(context_sum / u64_to_f64(context_count))
-        } else {
-            0
-        },
-        first_turn_context_avg_tokens,
-        first_turn_context_median_tokens,
-        over150k_context_ratio: if context_count > 0 {
-            u64_to_f64(over150k_count) / u64_to_f64(context_count)
-        } else {
-            0.0
-        },
-        over300k_context_ratio: if context_count > 0 {
-            u64_to_f64(over300k_count) / u64_to_f64(context_count)
-        } else {
-            0.0
-        },
-        empty_thinking_summary_ratio: if thinking_measured_turns > 0 {
-            u64_to_f64(empty_thinking_summary_turns) / u64_to_f64(thinking_measured_turns)
-        } else {
-            0.0
-        },
-        estimated_thinking_median_tokens,
-        estimated_thinking_mean_tokens,
-        empty_summary_with_hidden_thinking_ratio: if empty_thinking_summary_turns > 0 {
-            u64_to_f64(empty_summary_with_hidden200_turns)
-                / u64_to_f64(empty_thinking_summary_turns)
-        } else {
-            0.0
-        },
-        solo_ui_progress_turns,
-        avg_cache_hit_rate: if cache_hit_count > 0 {
-            cache_hit_sum / u64_to_f64(cache_hit_count)
-        } else {
-            0.0
-        },
-        over60s_gap_ratio: if turn_gaps_total > 0 {
-            u64_to_f64(turn_gaps_over60s) / u64_to_f64(turn_gaps_total)
-        } else {
-            0.0
-        },
-        long_sse60s_turns,
-        long_sse120s_turns,
-        network_error_count,
-        cache_miss_attribution: cache_miss,
+        };
+        let first_turn_context_avg_tokens = avg_u64(self.first_turn_context_sum, first_ctx_len);
+        let estimated_thinking_mean_tokens = avg_u64(self.estimated_thinking_sum, thinking_len);
+        let fast_denom = fast_total.max(a.session_fast_calls);
+        BenchmarkMetrics {
+            sessions: self.valid_sessions,
+            main_sessions: self.main_sessions,
+            subagent_sessions: self.subagent_sessions,
+            sessions_with_agy_fast: self.sessions_with_agy_fast,
+            sessions_with_snapshot: self.sessions_with_snapshot,
+            llm_turns: a.llm_turns,
+            tool_turns: a.tool_turns,
+            total_tool_calls: a.total_tool_calls,
+            total_logical_ops: a.total_logical_ops,
+            agy_fast_logical_ops: a.agy_fast_logical_ops,
+            avg_agy_fast_packing: round2(ratio(a.agy_fast_logical_ops, fast_denom)),
+            turns_per_10_logical_ops: round2(ratio(a.llm_turns, a.total_logical_ops) * 10.0),
+            single_tool_turn_ratio: ratio(a.single_tool_turns, a.tool_turns),
+            consecutive_single_chains_extra_turns: a.consecutive_single_chains_extra_turns,
+            active_time_sec: round2(a.active_time_sec),
+            llm_time_sec: round2(a.llm_time_sec),
+            stream_wait_sec: round2(a.stream_wait_sec),
+            tool_exec_time_sec: round2(a.tool_exec_time_sec),
+            total_input_tokens: a.total_input_tokens,
+            total_cache_read_tokens: a.total_cache_read_tokens,
+            total_output_tokens: a.total_output_tokens,
+            total_estimated_thinking_tokens: a.total_estimated_thinking_tokens,
+            effective_tps: if a.active_time_sec > 0.0 {
+                round2(a.timed_output_tokens / a.active_time_sec)
+            } else {
+                0.0
+            },
+            edit_file_calls: a.edit_file_calls,
+            redundant_same_turn_edit_file_calls: a.redundant_same_turn_edit_file_calls,
+            run_command_calls: a.run_command_calls,
+            readonly_search_run_command_calls: a.readonly_search_run_command_calls,
+            agy_fast_tool_calls,
+            agy_eager_calls: a.agy_eager_calls,
+            agy_lazy_calls: a.agy_lazy_calls,
+            agy_cli_calls: a.agy_cli_calls,
+            run_checks_full_mode_calls: a.run_checks_full_mode_calls,
+            run_checks_full_mode_build_test_calls: a.run_checks_full_mode_build_test_calls,
+            run_checks_full_mode_readonly_calls: a.run_checks_full_mode_readonly_calls,
+            run_checks_single_command_calls: a.run_checks_single_command_calls,
+            mcp_spill_calls: a.mcp_spill_calls,
+            agy_spill_calls: a.agy_spill_calls,
+            agy_truncated_calls: a.agy_truncated_calls,
+            agy_max_results_capped_calls: a.agy_max_results_capped_calls,
+            agy_error_calls: a.agy_error_calls,
+            agy_verify_failed_calls: a.agy_verify_failed_calls,
+            agy_unpaired_result_calls: a.agy_unpaired_result_calls,
+            agy_corrupted_arg_calls: a.agy_corrupted_arg_calls,
+            agy_corrupted_arg_wasted_sec: round2(a.agy_corrupted_arg_wasted_sec),
+            agy_corrupted_arg_wasted_out_tokens: a.agy_corrupted_arg_wasted_out_tokens,
+            agy_corrupted_arg_last_ms: a.agy_corrupted_arg_last_ms,
+            swarm_worker_sessions: self.swarm_worker_sessions,
+            swarm_worker_sessions_with_agy_fast: self.swarm_worker_sessions_with_agy_fast,
+            multi_mcp_turns: a.multi_mcp_turns,
+            multi_same_mcp_turns: a.multi_same_mcp_turns,
+            multi_diff_mcp_turns: a.multi_diff_mcp_turns,
+            multi_run_command_turns: a.multi_run_command_turns,
+            multi_file_read_turns: a.multi_file_read_turns,
+            media_loaded_count: a.media_loaded_count,
+            user_media_count: a.user_media_count,
+            tool_media_count: a.tool_media_count,
+            multimodal_high_ctx_turns: a.multimodal_high_ctx_turns,
+            multimodal_high_ctx_user_only_turns: a.multimodal_high_ctx_user_only_turns,
+            multimodal_high_ctx_tool_turns: a.multimodal_high_ctx_tool_turns,
+            avg_context_tokens: if a.context_count > 0 {
+                non_neg_f64_to_u64(a.context_sum / u64_to_f64(a.context_count))
+            } else {
+                0
+            },
+            first_turn_context_avg_tokens,
+            first_turn_context_median_tokens: non_neg_f64_to_u64(first_ctx_median),
+            over150k_context_ratio: ratio(a.over150k_count, a.context_count),
+            over300k_context_ratio: ratio(a.over300k_count, a.context_count),
+            empty_thinking_summary_ratio: ratio(
+                a.empty_thinking_summary_turns,
+                a.thinking_measured_turns,
+            ),
+            estimated_thinking_median_tokens: non_neg_f64_to_u64(thinking_median),
+            estimated_thinking_mean_tokens,
+            empty_summary_with_hidden_thinking_ratio: ratio(
+                a.empty_summary_with_hidden200_turns,
+                a.empty_thinking_summary_turns,
+            ),
+            solo_ui_progress_turns: a.solo_ui_progress_turns,
+            avg_cache_hit_rate: if a.cache_hit_count > 0 {
+                a.cache_hit_sum / u64_to_f64(a.cache_hit_count)
+            } else {
+                0.0
+            },
+            over60s_gap_ratio: ratio(a.turn_gaps_over60s, a.turn_gaps_total),
+            long_sse60s_turns: a.long_sse60s_turns,
+            long_sse120s_turns: a.long_sse120s_turns,
+            network_error_count: a.network_error_count,
+            cache_miss_attribution: a.cache_miss.clone(),
+        }
     }
+}
+
+fn nth_in_sorted_slices(slices: &[&[f64]], mut target: usize) -> f64 {
+    let mut ranges = [(0usize, 0usize); 6];
+    let n = slices.len().min(ranges.len());
+    for (slot, slice) in ranges[..n].iter_mut().zip(slices.iter()) {
+        *slot = (0, slice.len());
+    }
+    loop {
+        let mut best_idx = 0usize;
+        let mut best_len = 0usize;
+        for (i, &(start, end)) in ranges[..n].iter().enumerate() {
+            let len = end.saturating_sub(start);
+            if len > best_len {
+                best_len = len;
+                best_idx = i;
+            }
+        }
+        if best_len == 0 {
+            return 0.0;
+        }
+        let (b_start, b_end) = ranges[best_idx];
+        let pivot = slices[best_idx][b_start + (b_end - b_start) / 2];
+        let mut less_offsets = [0usize; 6];
+        let mut upper_offsets = [0usize; 6];
+        let mut less_count = 0usize;
+        let mut upper_count = 0usize;
+        for (i, &(start, end)) in ranges[..n].iter().enumerate() {
+            if start < end {
+                let sub = &slices[i][start..end];
+                let a = sub.partition_point(|x| x.total_cmp(&pivot).is_lt());
+                let b = a + sub[a..].partition_point(|x| x.total_cmp(&pivot).is_le());
+                less_offsets[i] = a;
+                upper_offsets[i] = b;
+                less_count += a;
+                upper_count += b;
+            }
+        }
+        if target < less_count {
+            for (range, &off) in ranges[..n].iter_mut().zip(&less_offsets[..n]) {
+                range.1 = range.0 + off;
+            }
+        } else if target < upper_count {
+            return pivot;
+        } else {
+            for (range, &off) in ranges[..n].iter_mut().zip(&upper_offsets[..n]) {
+                range.0 += off;
+            }
+            target -= upper_count;
+        }
+    }
+}
+
+fn median_of_sorted_slices(slices: &[&[f64]]) -> f64 {
+    let total: usize = slices.iter().map(|s| s.len()).sum();
+    if total == 0 {
+        return 0.0;
+    }
+    let mid = total / 2;
+    if let [only] = slices {
+        return if total % 2 == 1 {
+            only[mid]
+        } else {
+            f64::midpoint(only[mid - 1], only[mid])
+        };
+    }
+    if total % 2 == 1 {
+        nth_in_sorted_slices(slices, mid)
+    } else {
+        f64::midpoint(
+            nth_in_sorted_slices(slices, mid - 1),
+            nth_in_sorted_slices(slices, mid),
+        )
+    }
+}
+
+fn finish_sorted_folds(parts: &[&BenchFold]) -> BenchmarkMetrics {
+    let first_slices: Vec<&[f64]> = parts
+        .iter()
+        .map(|p| p.first_turn_context_samples.as_slice())
+        .collect();
+    let think_slices: Vec<&[f64]> = parts
+        .iter()
+        .map(|p| p.acc.estimated_thinking_samples.as_slice())
+        .collect();
+    let first_len: usize = first_slices.iter().map(|s| s.len()).sum();
+    let think_len: usize = think_slices.iter().map(|s| s.len()).sum();
+    let first_med = median_of_sorted_slices(&first_slices);
+    let think_med = median_of_sorted_slices(&think_slices);
+    if let [only] = parts {
+        return only.to_metrics(first_len, first_med, think_len, think_med);
+    }
+    let mut combined = BenchFold::default();
+    for part in parts {
+        combined.add_fold_scalars(part);
+    }
+    combined.to_metrics(first_len, first_med, think_len, think_med)
+}
+
+/// Fold per-session accumulators in slice order into exact [`BenchmarkMetrics`].
+#[must_use]
+pub fn merge_session_bench(items: &[&SessionBenchAccum]) -> BenchmarkMetrics {
+    let mut fold = BenchFold::default();
+    for acc in items {
+        fold.add_session(acc);
+    }
+    let first_med = median_of(&fold.first_turn_context_samples);
+    let think_med = median_of(&fold.acc.estimated_thinking_samples);
+    fold.to_metrics(
+        fold.first_turn_context_samples.len(),
+        first_med,
+        fold.acc.estimated_thinking_samples.len(),
+        think_med,
+    )
 }
 
 /// Build a per-session accumulator restricted strictly to turns matching `model`.
 #[must_use]
 #[inline(never)]
 pub fn filter_session_bench_for_model(session: &AnalyzedSession, model: &str) -> SessionBenchAccum {
+    let canonical_model = canonical_model_label(model);
     let mut matching_turns = 0u64;
     let mut matching_tokens = 0u64;
     for t in &session.turns {
-        if model_matches_filter(&t.model, model) {
+        if model_matches_canonical(&t.model, &canonical_model) {
             matching_turns = matching_turns.saturating_add(1);
             matching_tokens = matching_tokens
                 .saturating_add(t.input_tokens)
@@ -825,7 +813,7 @@ pub fn filter_session_bench_for_model(session: &AnalyzedSession, model: &str) ->
     let mut matching_benches = session
         .model_benches
         .iter()
-        .filter(|(m, _)| model_matches_filter(m, model));
+        .filter(|(m, _)| model_matches_canonical(m, &canonical_model));
     if let (Some((_, bench)), None) = (matching_benches.next(), matching_benches.next())
         && bench.llm_turns == matching_turns
         && bench
@@ -844,7 +832,7 @@ pub fn filter_session_bench_for_model(session: &AnalyzedSession, model: &str) ->
     for t in &session.turns {
         let prev = prev_turn_model;
         prev_turn_model = Some(t.model.as_ref());
-        if !model_matches_filter(&t.model, model) {
+        if !model_matches_canonical(&t.model, &canonical_model) {
             continue;
         }
         acc.has_planner = true;
@@ -906,42 +894,40 @@ pub fn filter_session_bench_for_model(session: &AnalyzedSession, model: &str) ->
 }
 
 /// Build overall and per-session-kind with/without `agy-fast` cohorts from pre-filtered benches.
+///
+/// Folds `items` once into 6 disjoint `(SessionKind, uses_agy_fast)` buckets, sorts each bucket's
+/// sample vectors once, and derives every combined cohort without extra allocations or re-sorts.
 #[must_use]
 pub fn build_usage_split_from_benches(items: &[&SessionBenchAccum]) -> UsageSplitMetrics {
-    let bucket_for = |kind: Option<SessionKind>| -> UsageSplitBucket {
-        let select = |fast: Option<bool>| -> Vec<&SessionBenchAccum> {
-            items
-                .iter()
-                .copied()
-                .filter(|acc| {
-                    kind.is_none_or(|want| acc.kind == want)
-                        && fast.is_none_or(|want| (acc.session_fast_calls > 0) == want)
-                })
-                .collect()
+    let mut buckets: [BenchFold; 6] = std::array::from_fn(|_| BenchFold::default());
+    for &acc in items {
+        let kind_idx = match acc.kind {
+            SessionKind::Main => 0,
+            SessionKind::Subagent => 1,
+            SessionKind::Swarm => 2,
         };
-        let overall = merge_session_bench(&select(None));
-        let with_agy_fast = merge_session_bench(&select(Some(true)));
-        let without_agy_fast = merge_session_bench(&select(Some(false)));
-        UsageSplitBucket {
-            overall,
-            with_agy_fast,
-            without_agy_fast,
-        }
+        let fast_idx = usize::from(acc.session_fast_calls > 0);
+        buckets[kind_idx * 2 + fast_idx].add_session(acc);
+    }
+    for bucket in &mut buckets {
+        bucket.sort_samples();
+    }
+    let [m_no, m_yes, s_no, s_yes, w_no, w_yes] = &buckets;
+
+    let make_kind = |no: &BenchFold, yes: &BenchFold| UsageSplitBucket {
+        overall: finish_sorted_folds(&[no, yes]),
+        with_agy_fast: finish_sorted_folds(&[yes]),
+        without_agy_fast: finish_sorted_folds(&[no]),
     };
 
-    let all = bucket_for(None);
-    let main = bucket_for(Some(SessionKind::Main));
-    let subagent = bucket_for(Some(SessionKind::Subagent));
-    let swarm = bucket_for(Some(SessionKind::Swarm));
-
     UsageSplitMetrics {
-        overall: all.overall,
-        with_agy_fast: all.with_agy_fast,
-        without_agy_fast: all.without_agy_fast,
+        overall: finish_sorted_folds(&[m_no, m_yes, s_no, s_yes, w_no, w_yes]),
+        with_agy_fast: finish_sorted_folds(&[m_yes, s_yes, w_yes]),
+        without_agy_fast: finish_sorted_folds(&[m_no, s_no, w_no]),
         by_session_kind: Some(UsageSplitByKind {
-            main,
-            subagent,
-            swarm,
+            main: make_kind(m_no, m_yes),
+            subagent: make_kind(s_no, s_yes),
+            swarm: make_kind(w_no, w_yes),
         }),
     }
 }

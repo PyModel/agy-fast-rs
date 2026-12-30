@@ -212,10 +212,17 @@ impl CorpusDiscoveryCache {
                 cached.pending_session_dirs = still_pending;
             }
             let mut combined_skipped = cached.walk_skipped.clone();
-            for list in cached.probe_skipped.values() {
-                for sk in list {
-                    if !combined_skipped.contains(sk) {
-                        combined_skipped.push(sk.clone());
+            if !cached.probe_skipped.is_empty() {
+                let mut seen: HashSet<(&str, Option<&str>, &str)> = cached
+                    .walk_skipped
+                    .iter()
+                    .map(|sk| (sk.path.as_str(), sk.code.as_deref(), sk.reason.as_str()))
+                    .collect();
+                for list in cached.probe_skipped.values() {
+                    for sk in list {
+                        if seen.insert((sk.path.as_str(), sk.code.as_deref(), sk.reason.as_str())) {
+                            combined_skipped.push(sk.clone());
+                        }
                     }
                 }
             }

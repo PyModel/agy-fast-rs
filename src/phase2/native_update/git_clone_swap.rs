@@ -3,62 +3,15 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::phase2::installer::{NATIVE_BIN_NAME, PLUGIN_NAME, lstat_safe, rules};
+use crate::phase2::swap_utils::{backup_path_for, parent_or_dot, rename_with_lock_retry};
 use crate::phase2::updater::{
     SKIPPED_BY_USER, UpdateRunResult, hold_update_state, is_clean_plugin_git_clone_with_env, ver_eq,
 };
-use crate::utils::fs_utils::random_hex_bytes;
 
 use super::{NativeUpdateContext, leave_available};
-
-#[cfg(windows)]
-const WINDOWS_LOCK_RETRY_MS: &[u64] = &[25, 50, 100, 200, 400, 800];
-
-fn is_locked_err(err: &io::Error) -> bool {
-    #[cfg(windows)]
-    {
-        err.raw_os_error().is_some_and(|c| matches!(c, 5 | 32 | 33))
-    }
-    #[cfg(unix)]
-    {
-        err.raw_os_error().is_some_and(|c| {
-            c == rustix::io::Errno::BUSY.raw_os_error()
-                || c == rustix::io::Errno::TXTBSY.raw_os_error()
-        })
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = err;
-        false
-    }
-}
-
-fn rename_with_lock_retry(src: &Path, dst: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        let mut last_err = match fs::rename(src, dst) {
-            Ok(()) => return Ok(()),
-            Err(err) if is_locked_err(&err) => err,
-            Err(err) => return Err(err),
-        };
-        for &delay_ms in WINDOWS_LOCK_RETRY_MS {
-            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-            match fs::rename(src, dst) {
-                Ok(()) => return Ok(()),
-                Err(err) if is_locked_err(&err) => last_err = err,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(last_err)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = is_locked_err;
-        fs::rename(src, dst)
-    }
-}
 
 fn clear_readonly_recursive(dir: &Path) {
     let Ok(meta) = fs::symlink_metadata(dir) else {
@@ -174,23 +127,6 @@ fn copy_staged_tree(src_root: &Path, dst_root: &Path) -> Result<(), String> {
         Ok(())
     }
     walk(src_root, src_root, dst_root)
-}
-
-fn parent_or_dot(p: &Path) -> &Path {
-    p.parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-}
-
-fn backup_path_for(dst: &Path) -> PathBuf {
-    let base = dst
-        .file_name()
-        .map_or_else(|| PLUGIN_NAME.into(), |n| n.to_string_lossy().into_owned());
-    parent_or_dot(dst).join(format!(
-        ".{base}.agy-backup-{}-{}",
-        std::process::id(),
-        random_hex_bytes(8)
-    ))
 }
 
 pub(super) enum SwapOutcome {

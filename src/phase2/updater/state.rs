@@ -20,19 +20,19 @@ use super::types::{
     ToolProfile, UpdateChannel, UpdateState, UpdateStatePatch, UpdaterConfig,
 };
 use super::{
-    UpdateLockGuard, UpdaterPaths, acquire_lock_for_paths, get_env, get_updater_paths, homebrew,
-    is_global_plugin_dir,
+    UpdateLockGuard, UpdaterPaths, acquire_lock, acquire_lock_for_paths, get_env,
+    get_updater_paths, homebrew, is_global_plugin_dir,
 };
 
 const MAX_UPDATER_JSON_BYTES: u64 = 1024 * 1024;
 /// A shorter check interval also shortens the pause.
 const MAX_ATTEMPT_PAUSE_MS: i64 = 5 * 60 * 1000;
-/// Another process holds the state lock only while it replaces one small file, but a busy disk can
-/// make that slow.
+/// Another process holds the state or config lock only while it replaces one small file, but a
+/// busy disk can make that slow.
 const STATE_LOCK_WAIT: Duration = Duration::from_secs(10);
 /// The host ends a session start after 5 seconds, and the hook can write twice.
 const HOOK_STATE_LOCK_WAIT: Duration = Duration::from_millis(500);
-const STATE_LOCK_POLL: Duration = Duration::from_millis(5);
+const LOCK_BACKOFF_MS: &[u64] = &[1, 2, 5, 10];
 
 #[must_use]
 pub fn parse_auto_update_mode(raw: &str) -> Option<AutoUpdateMode> {
@@ -180,6 +180,9 @@ pub(crate) fn write_updater_config_map(
     }
     create_strict_dir_0700(dir, &owned)
         .ok_or_else(|| format!("Refusing to write unsafe cache dir: {}", dir.display()))?;
+    // `config.lock` is strictly a leaf lock (never held across `state.lock` or `update.lock`),
+    // serializing the entire read-modify-write of `config.json` without deadlock risk.
+    let _turn = lock_config(&paths, STATE_LOCK_WAIT)?;
     let cfg_file = paths.config_file;
     if let Some(st) = lstat_safe(&cfg_file)
         && !is_safe_owned_entry(&st, "file")
@@ -237,6 +240,42 @@ fn read_state_file(path: &Path) -> UpdateState {
     read_json_map(path, true).map_or_default(|m| UpdateState::from_json_map(&m))
 }
 
+fn acquire_file_lock_with_backoff(
+    target_file: &Path,
+    wait: Duration,
+    mut try_lock: impl FnMut() -> Result<Option<UpdateLockGuard>, String>,
+) -> Result<UpdateLockGuard, String> {
+    let deadline = Instant::now() + wait;
+    let mut step = 0usize;
+    loop {
+        if let Some(guard) = try_lock()? {
+            return Ok(guard);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "Another agy-fast process still changes {}. Try again.",
+                target_file.display()
+            ));
+        }
+        let delay = Duration::from_millis(LOCK_BACKOFF_MS[step.min(LOCK_BACKOFF_MS.len() - 1)])
+            .min(remaining);
+        step = step.saturating_add(1);
+        std::thread::sleep(delay);
+    }
+}
+
+/// Waits for the turn of this process to change `config.json`.
+///
+/// # Errors
+///
+/// Fails when another process still holds `config.lock` after `wait`, or when the lock file is
+/// not usable.
+fn lock_config(paths: &UpdaterPaths, wait: Duration) -> Result<UpdateLockGuard, String> {
+    let lock_path = paths.config_file.with_extension("lock");
+    acquire_file_lock_with_backoff(&paths.config_file, wait, || acquire_lock(&lock_path))
+}
+
 /// Waits for the turn of this process to change the state in `file`.
 ///
 /// # Errors
@@ -245,19 +284,9 @@ fn read_state_file(path: &Path) -> UpdateState {
 /// A write without a turn could lose the change of another process.
 fn lock_state(paths: &UpdaterPaths, wait: Duration) -> Result<UpdateLockGuard, String> {
     let lock_path = paths.state_file.with_extension("lock");
-    let deadline = Instant::now() + wait;
-    loop {
-        match acquire_lock_for_paths(paths, &lock_path)? {
-            Some(guard) => return Ok(guard),
-            None if Instant::now() < deadline => std::thread::sleep(STATE_LOCK_POLL),
-            None => {
-                return Err(format!(
-                    "Another agy-fast process still changes {}. Try again.",
-                    paths.state_file.display()
-                ));
-            }
-        }
-    }
+    acquire_file_lock_with_backoff(&paths.state_file, wait, || {
+        acquire_lock_for_paths(paths, &lock_path)
+    })
 }
 
 /// Returns the state, which no other process can change until the caller drops the guard.

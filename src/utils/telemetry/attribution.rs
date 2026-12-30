@@ -184,10 +184,17 @@ pub fn canonical_model_label(raw: &str) -> Cow<'_, str> {
     }
 }
 
+/// Return `true` when `raw` matches an already-canonicalized filter label.
+#[must_use]
+pub fn model_matches_canonical(raw: &str, canonical_filter: &str) -> bool {
+    canonical_model_label(raw) == canonical_filter
+}
+
 /// Return `true` when `raw` matches `filter` after canonical model-label normalization.
 #[must_use]
 pub fn model_matches_filter(raw: &str, filter: &str) -> bool {
-    canonical_model_label(raw) == canonical_model_label(filter)
+    let canonical_filter = canonical_model_label(filter);
+    model_matches_canonical(raw, &canonical_filter)
 }
 
 /// Total, panic-free parser decomposing any model identifier into `(family, effort)`.

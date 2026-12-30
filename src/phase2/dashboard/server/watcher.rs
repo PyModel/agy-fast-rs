@@ -22,6 +22,36 @@ pub(super) fn compute_telemetry_fingerprint(sources: &[TelemetrySource]) -> Vec<
         .collect()
 }
 
+/// Waits up to `interval` on `notify_cv` so shutdown wakes the watcher immediately while
+/// ignoring unrelated SSE notifications until the tick deadline elapses.
+fn wait_for_next_tick(state: &SharedDashboardState, interval: Duration) -> bool {
+    let deadline = Instant::now() + interval;
+    let Ok(mut guard) = state.notify_lock.lock() else {
+        thread::sleep(interval);
+        return !state.shutdown.load(Ordering::Acquire);
+    };
+    loop {
+        if state.shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return true;
+        }
+        let (next_guard, result) = state
+            .notify_cv
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard = next_guard;
+        if state.shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        if result.timed_out() {
+            return true;
+        }
+    }
+}
+
 pub(super) fn run_watcher_loop(
     state: &SharedDashboardState,
     interval: Duration,
@@ -33,11 +63,7 @@ pub(super) fn run_watcher_loop(
     let mut last_rediscover = Instant::now();
     let mut last_transcript = Instant::now();
 
-    while !state.shutdown.load(Ordering::Acquire) {
-        thread::sleep(interval);
-        if state.shutdown.load(Ordering::Acquire) {
-            break;
-        }
+    while wait_for_next_tick(state, interval) {
         if last_rediscover.elapsed() >= rediscover_every {
             last_rediscover = Instant::now();
             if state.sources_cfg.telemetry_sources.is_none() {

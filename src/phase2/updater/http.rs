@@ -1,11 +1,31 @@
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::net::IpAddr;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+use sha2::{Digest, Sha256};
 
 use super::types::{
     ALLOWED_GITHUB_ASSET_HOSTS, MAX_CHECKSUMS_BYTES, MAX_GITHUB_API_BYTES, MAX_HTTP_ERROR_BYTES,
     MAX_HTTP_REDIRECTS,
 };
+
+/// Connect timeout on the lazily initialized shared `ureq::Agent`. Any request whose overall
+/// timeout is at least this long reuses the shared TLS/connection pool; shorter per-request
+/// timeouts build a dedicated agent so `timeout_connect` never exceeds `timeout_ms`.
+const SHARED_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+fn shared_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .https_only(true)
+            .redirects(0)
+            .timeout_connect(SHARED_CONNECT_TIMEOUT)
+            .build()
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpResponse {
@@ -57,6 +77,30 @@ pub trait HttpClient: Send + Sync {
     ) -> Result<HttpBytesResponse, String> {
         Err("Binary HTTP downloads are not supported by this HttpClient".into())
     }
+
+    /// Streams a binary response into `writer` while computing its lowercase hex SHA-256 digest,
+    /// enforcing a strict `max_bytes` cap. Returns `(http_status, sha256_hex)`.
+    fn download_to_writer(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        timeout_ms: u64,
+        max_bytes: usize,
+        writer: &mut dyn Write,
+    ) -> Result<(u16, String), String> {
+        let dl = self.get_bytes(url, headers, timeout_ms, max_bytes)?;
+        if dl.body.len() > max_bytes {
+            return Err(format!(
+                "HTTP response body exceeds maximum allowed size ({max_bytes} bytes)"
+            ));
+        }
+        if (200..300).contains(&dl.status) {
+            writer
+                .write_all(&dl.body)
+                .map_err(|e| format!("Failed to write downloaded body: {e}"))?;
+        }
+        Ok((dl.status, hex::encode(Sha256::digest(&dl.body))))
+    }
 }
 
 pub fn validate_redirect_url(location: &str, allowed_hosts: &[&str]) -> Result<String, String> {
@@ -94,18 +138,29 @@ fn body_cap_for(url: &str) -> usize {
     MAX_GITHUB_API_BYTES
 }
 
-fn fetch_with_redirects(
+enum RedirectOutcome {
+    Response(Box<ureq::Response>),
+    ErrorStatus(u16, Vec<u8>),
+}
+
+fn open_with_redirects(
     url: &str,
     headers: &[(&str, &str)],
     timeout_ms: u64,
     fixed_cap: Option<usize>,
-) -> Result<(u16, Vec<u8>, Option<String>), String> {
+) -> Result<(RedirectOutcome, usize), String> {
     let timeout = Duration::from_millis(timeout_ms);
-    let agent = ureq::AgentBuilder::new()
-        .https_only(true)
-        .redirects(0)
-        .timeout_connect(timeout)
-        .build();
+    let owned_agent;
+    let agent: &ureq::Agent = if timeout >= SHARED_CONNECT_TIMEOUT {
+        shared_agent()
+    } else {
+        owned_agent = ureq::AgentBuilder::new()
+            .https_only(true)
+            .redirects(0)
+            .timeout_connect(timeout)
+            .build();
+        &owned_agent
+    };
     let mut cur = validate_redirect_url(url, ALLOWED_GITHUB_ASSET_HOSTS)?;
     let init_host = parse_https_host(&cur).unwrap_or_default();
     let mut cap = fixed_cap.unwrap_or_else(|| body_cap_for(&cur));
@@ -141,19 +196,7 @@ fn fetch_with_redirects(
                     cur = next;
                     continue;
                 }
-                let link = resp.header("link").map(str::to_string);
-                let lim = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
-                let mut buf = Vec::with_capacity(cap.min(64 * 1024));
-                resp.into_reader()
-                    .take(lim)
-                    .read_to_end(&mut buf)
-                    .map_err(|e| e.to_string())?;
-                if buf.len() > cap {
-                    return Err(format!(
-                        "HTTP response body exceeds maximum allowed size ({cap} bytes)"
-                    ));
-                }
-                return Ok((st, buf, link));
+                return Ok((RedirectOutcome::Response(Box::new(resp)), cap));
             }
             Err(ureq::Error::Status(st, resp)) => {
                 let mut buf = Vec::new();
@@ -161,7 +204,7 @@ fn fetch_with_redirects(
                     .into_reader()
                     .take(MAX_HTTP_ERROR_BYTES as u64)
                     .read_to_end(&mut buf);
-                return Ok((st, buf, None));
+                return Ok((RedirectOutcome::ErrorStatus(st, buf), cap));
             }
             Err(ureq::Error::Transport(e)) => return Err(e.to_string()),
         }
@@ -169,6 +212,65 @@ fn fetch_with_redirects(
     Err(format!(
         "HTTP redirect limit exceeded (max {MAX_HTTP_REDIRECTS})"
     ))
+}
+
+fn fetch_with_redirects(
+    url: &str,
+    headers: &[(&str, &str)],
+    timeout_ms: u64,
+    fixed_cap: Option<usize>,
+) -> Result<(u16, Vec<u8>, Option<String>), String> {
+    match open_with_redirects(url, headers, timeout_ms, fixed_cap)? {
+        (RedirectOutcome::ErrorStatus(st, buf), _) => Ok((st, buf, None)),
+        (RedirectOutcome::Response(resp), cap) => {
+            let st = resp.status();
+            let link = resp.header("link").map(str::to_string);
+            let lim = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
+            let mut buf = Vec::with_capacity(cap.min(STREAM_CHUNK_BYTES));
+            resp.into_reader()
+                .take(lim)
+                .read_to_end(&mut buf)
+                .map_err(|e| e.to_string())?;
+            if buf.len() > cap {
+                return Err(format!(
+                    "HTTP response body exceeds maximum allowed size ({cap} bytes)"
+                ));
+            }
+            Ok((st, buf, link))
+        }
+    }
+}
+
+fn copy_bounded_with_sha256(
+    mut reader: impl Read,
+    writer: &mut dyn Write,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut total = 0u64;
+    let cap_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                if total > cap_u64 {
+                    return Err(format!(
+                        "HTTP response body exceeds maximum allowed size ({max_bytes} bytes)"
+                    ));
+                }
+                let chunk = &buf[..n];
+                hasher.update(chunk);
+                writer
+                    .write_all(chunk)
+                    .map_err(|e| format!("Failed to write downloaded body: {e}"))?;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -212,6 +314,27 @@ impl HttpClient for UreqHttpClient {
     ) -> Result<HttpBytesResponse, String> {
         let (status, body, _) = fetch_with_redirects(url, headers, timeout_ms, Some(max_bytes))?;
         Ok(HttpBytesResponse { status, body })
+    }
+
+    fn download_to_writer(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        timeout_ms: u64,
+        max_bytes: usize,
+        writer: &mut dyn Write,
+    ) -> Result<(u16, String), String> {
+        match open_with_redirects(url, headers, timeout_ms, Some(max_bytes))? {
+            (RedirectOutcome::ErrorStatus(st, _), _) => Ok((st, String::new())),
+            (RedirectOutcome::Response(resp), cap) => {
+                let st = resp.status();
+                if !(200..300).contains(&st) {
+                    return Ok((st, String::new()));
+                }
+                let sha = copy_bounded_with_sha256(resp.into_reader(), writer, cap)?;
+                Ok((st, sha))
+            }
+        }
     }
 }
 
@@ -272,4 +395,42 @@ fn parse_https_host(raw_url: &str) -> Result<String, ()> {
         return Err(());
     }
     Ok(low)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use sha2::{Digest, Sha256};
+
+    use super::{STREAM_CHUNK_BYTES, copy_bounded_with_sha256, shared_agent};
+
+    #[test]
+    fn shared_agent_returns_same_static_instance() {
+        let a = std::ptr::from_ref(shared_agent());
+        let b = std::ptr::from_ref(shared_agent());
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn copy_bounded_with_sha256_streams_multi_chunk_and_enforces_cap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let payload: Vec<u8> = (0..(STREAM_CHUNK_BYTES * 2 + 123))
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+
+        let mut sink = Vec::new();
+        let got_sha = copy_bounded_with_sha256(Cursor::new(&payload), &mut sink, payload.len())?;
+        assert_eq!(sink, payload);
+        assert_eq!(got_sha, expected_sha);
+
+        let mut capped_sink = Vec::new();
+        let err =
+            copy_bounded_with_sha256(Cursor::new(&payload), &mut capped_sink, payload.len() - 1)
+                .err()
+                .ok_or("expected cap error")?;
+        assert!(err.contains("exceeds maximum allowed size"), "{err}");
+        Ok(())
+    }
 }

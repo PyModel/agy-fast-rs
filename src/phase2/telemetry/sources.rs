@@ -4,6 +4,7 @@
 //! profiles never share a directory with `~/.gemini`. Stores stay separate on disk; only
 //! readers (`telemetry`, `doctor`, `benchmark suggest`) merge them.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -138,25 +139,41 @@ pub(super) fn read_all_sources_with_legacy_count() -> (Vec<SourceEvents>, usize)
 #[must_use]
 pub fn merge_source_events(sources: &[SourceEvents]) -> ReadEventsResult {
     let mut merged = ReadEventsResult::default();
-    for (index, src) in sources.iter().enumerate() {
-        let scoped = |mut ev: crate::utils::telemetry::TelemetryEvent| {
-            ev.source_index = index;
-            ev
-        };
-        merged
-            .events
-            .extend(src.read.events.iter().cloned().map(scoped));
-        merged
-            .gap_markers
-            .extend(src.read.gap_markers.iter().cloned());
-        merged
-            .hook_attributions
-            .extend(src.read.hook_attributions.iter().cloned().map(scoped));
-        merged.unsupported_lines += src.read.unsupported_lines;
-        merged.corrupt_lines += src.read.corrupt_lines;
-        merged.files_read += src.read.files_read;
-        merged.total_bytes = merged.total_bytes.saturating_add(src.read.total_bytes);
-        merged.read_errors += src.read.read_errors;
+    if let [only] = sources {
+        merged = only.read.clone();
+        for ev in &mut merged.events {
+            ev.source_index = 0;
+        }
+        for ev in &mut merged.hook_attributions {
+            ev.source_index = 0;
+        }
+    } else {
+        let total_events: usize = sources.iter().map(|s| s.read.events.len()).sum();
+        let total_gaps: usize = sources.iter().map(|s| s.read.gap_markers.len()).sum();
+        let total_hooks: usize = sources.iter().map(|s| s.read.hook_attributions.len()).sum();
+        merged.events.reserve(total_events);
+        merged.gap_markers.reserve(total_gaps);
+        merged.hook_attributions.reserve(total_hooks);
+        for (index, src) in sources.iter().enumerate() {
+            let scoped = |mut ev: crate::utils::telemetry::TelemetryEvent| {
+                ev.source_index = index;
+                ev
+            };
+            merged
+                .events
+                .extend(src.read.events.iter().cloned().map(scoped));
+            merged
+                .gap_markers
+                .extend(src.read.gap_markers.iter().cloned());
+            merged
+                .hook_attributions
+                .extend(src.read.hook_attributions.iter().cloned().map(scoped));
+            merged.unsupported_lines += src.read.unsupported_lines;
+            merged.corrupt_lines += src.read.corrupt_lines;
+            merged.files_read += src.read.files_read;
+            merged.total_bytes = merged.total_bytes.saturating_add(src.read.total_bytes);
+            merged.read_errors += src.read.read_errors;
+        }
     }
     // Independent writers can append out of order even in a single store.
     for stream in [&mut merged.events, &mut merged.hook_attributions] {
@@ -167,23 +184,57 @@ pub fn merge_source_events(sources: &[SourceEvents]) -> ReadEventsResult {
     merged
 }
 
+/// Borrow the single store directly when it is already sorted and `source_index == 0`, falling
+/// back to [`merge_source_events`] when multiple stores or out-of-order events require merging.
+pub(crate) fn merge_source_events_cow(sources: &[SourceEvents]) -> Cow<'_, ReadEventsResult> {
+    if let [only] = sources
+        && only.read.events.is_sorted_by_key(|ev| ev.ts_ms)
+        && only.read.hook_attributions.is_sorted_by_key(|ev| ev.ts_ms)
+        && only.read.events.iter().all(|ev| ev.source_index == 0)
+        && only
+            .read
+            .hook_attributions
+            .iter()
+            .all(|ev| ev.source_index == 0)
+    {
+        return Cow::Borrowed(&only.read);
+    }
+    Cow::Owned(merge_source_events(sources))
+}
+
 /// Per-store counts for the events selected by `filter`.
 #[must_use]
 pub fn summarize_sources(sources: &[SourceEvents], filter: &TelemetryFilter) -> Vec<SourceSummary> {
     sources
         .iter()
         .map(|src| {
-            let selected = || src.read.events.iter().filter(|ev| filter.matches(ev));
-            let on = |surface| selected().filter(|ev| ev.surface == surface).count();
-            let session_starts = selected()
-                .filter(|ev| ev.tool_name() == "session_start")
-                .count();
-            let (mcp_calls, cli_calls) = (on(TelemetrySurface::Mcp), on(TelemetrySurface::Cli));
+            let mut calls = 0usize;
+            let mut errors = 0usize;
+            let mut session_starts = 0usize;
+            let mut mcp_calls = 0usize;
+            let mut cli_calls = 0usize;
+            for ev in &src.read.events {
+                if !filter.matches(ev) {
+                    continue;
+                }
+                calls += 1;
+                if !ev.ok {
+                    errors += 1;
+                }
+                if ev.tool_name() == "session_start" {
+                    session_starts += 1;
+                }
+                match ev.surface {
+                    TelemetrySurface::Mcp => mcp_calls += 1,
+                    TelemetrySurface::Cli => cli_calls += 1,
+                    TelemetrySurface::Hook => {}
+                }
+            }
             SourceSummary {
                 label: src.source.label.clone(),
                 dir: src.source.paths.telemetry_dir.display().to_string(),
-                calls: selected().count(),
-                errors: selected().filter(|ev| !ev.ok).count(),
+                calls,
+                errors,
                 read_errors: src.read.read_errors,
                 unsupported_lines: src.read.unsupported_lines,
                 corrupt_lines: src.read.corrupt_lines,
