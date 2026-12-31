@@ -9,13 +9,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Bug Fixes
 
-* **gitignore:** read the global git config each time on Windows ([04af7e9](https://github.com/PyModel/agy-fast-rs/commit/04af7e9898fa446b62e6e4f146516a4788d81848))
-* **installer:** keep the plugin when GEMINI_HOME is another path of the main home ([#125](https://github.com/PyModel/agy-fast-rs/issues/125)) ([8f0f2d1](https://github.com/PyModel/agy-fast-rs/commit/8f0f2d15184bc475dd65c3da1aaf6adfeb39e7a1))
-* **swarm-rules:** keep a pending exclusion when its turn is lost ([e600ee6](https://github.com/PyModel/agy-fast-rs/commit/e600ee67aafb81c0fc4f01b129f0f38543ae5a9f))
-* **swarm-rules:** keep and show the user's own GEMINI.md ([#127](https://github.com/PyModel/agy-fast-rs/issues/127)) ([e121882](https://github.com/PyModel/agy-fast-rs/commit/e12188272b6acfff1a47a7052165ace6660294cc))
-* **swarm-rules:** keep other sessions out when only the lock file is deleted ([#124](https://github.com/PyModel/agy-fast-rs/issues/124)) ([59cebc3](https://github.com/PyModel/agy-fast-rs/commit/59cebc3ee37943a15b419492042706c6b6b00b03))
-* **telemetry:** keep recording after a failure and stop on opt-out ([#128](https://github.com/PyModel/agy-fast-rs/issues/128)) ([cabd070](https://github.com/PyModel/agy-fast-rs/commit/cabd070dc785bfeca9c6b6dc2acffe3ce6ae4752))
-* **updater:** keep one lock holder after the cache directory is deleted ([feb48e9](https://github.com/PyModel/agy-fast-rs/commit/feb48e96e659f20d7ea5ec09036bea4045b9f262))
+* **gitignore:** read the global git config each time on Windows ([04af7e9](https://github.com/PyModel/agy-fast-rs/commit/04af7e9898fa446b62e6e4f146516a4788d81848)) by @elkaix
+* **installer:** keep the plugin when GEMINI_HOME is another path of the main home ([#125](https://github.com/PyModel/agy-fast-rs/issues/125)) ([8f0f2d1](https://github.com/PyModel/agy-fast-rs/commit/8f0f2d15184bc475dd65c3da1aaf6adfeb39e7a1)) by @elkaix
+* **swarm-rules:** keep a pending exclusion when its turn is lost ([e600ee6](https://github.com/PyModel/agy-fast-rs/commit/e600ee67aafb81c0fc4f01b129f0f38543ae5a9f)) by @elkaix
+* **swarm-rules:** keep and show the user's own GEMINI.md ([#127](https://github.com/PyModel/agy-fast-rs/issues/127)) ([e121882](https://github.com/PyModel/agy-fast-rs/commit/e12188272b6acfff1a47a7052165ace6660294cc)) by @elkaix
+* **swarm-rules:** keep other sessions out when only the lock file is deleted ([#124](https://github.com/PyModel/agy-fast-rs/issues/124)) ([59cebc3](https://github.com/PyModel/agy-fast-rs/commit/59cebc3ee37943a15b419492042706c6b6b00b03)) by @elkaix
+* **telemetry:** keep recording after a failure and stop on opt-out ([#128](https://github.com/PyModel/agy-fast-rs/issues/128)) ([cabd070](https://github.com/PyModel/agy-fast-rs/commit/cabd070dc785bfeca9c6b6dc2acffe3ce6ae4752)) by @elkaix
+* **updater:** keep one lock holder after the cache directory is deleted ([feb48e9](https://github.com/PyModel/agy-fast-rs/commit/feb48e96e659f20d7ea5ec09036bea4045b9f262)) by @elkaix
 
 ## [0.16.0](https://github.com/PyModel/agy-fast-rs/compare/v0.15.0...v0.16.0) (2026-12-31)
 
