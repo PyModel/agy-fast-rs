@@ -7,18 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [0.18.0](https://github.com/PyModel/agy-fast-rs/compare/v0.17.0...v0.18.0) (2026-12-31)
 
 
-### Features
-
-* **hooks:** allow one more reminder after each compaction ([77ae398](https://github.com/PyModel/agy-fast-rs/commit/77ae3981f33badc2313d2bc8b9d8211f1db2650f)) by @elkaix
-* **hooks:** allow one more reminder after each compaction ([19755cf](https://github.com/PyModel/agy-fast-rs/commit/19755cf4d6ab2efc6f314161b9a9507d71a32bdf)) by @elkaix
-
-
 ### Bug Fixes
 
 * **doctor:** name the action that helps with telemetry of another version ([54688e8](https://github.com/PyModel/agy-fast-rs/commit/54688e823754fd89144d8fe50b3deb3bb9942d56)) by @elkaix
-* **hooks:** limit the reminder after a compaction to trial builds ([79085d6](https://github.com/PyModel/agy-fast-rs/commit/79085d67ae8da57396467dc22ff8aaf74a436894)) by @elkaix
-* **hooks:** limit the reminder after a compaction to trial builds ([6f6ac15](https://github.com/PyModel/agy-fast-rs/commit/6f6ac15a60a638f9e44dc7fa5499d92317e911ff)) by @elkaix
-* **hooks:** tie an unused compaction to its transcript ([6526e77](https://github.com/PyModel/agy-fast-rs/commit/6526e77a037114ac56d5af8a8b3dccf7878cbcbb)) by @elkaix
 * **installer:** keep agy from loading the staged plugin as a second server ([5f76ff4](https://github.com/PyModel/agy-fast-rs/commit/5f76ff49a8f898b6d2401a6e29bd1a977bfe995b)) by @elkaix
 * **scripts:** count every form of an agy-fast call in the trial ([051c204](https://github.com/PyModel/agy-fast-rs/commit/051c204c3e9d188f1b33696e748753651c9b7db6)) by @elkaix
 * **scripts:** count only tool runs and skip replaced transcripts in the trial ([96351fd](https://github.com/PyModel/agy-fast-rs/commit/96351fda07ee0e31e3c1076fdf8550c6c299ff2d)) by @elkaix
