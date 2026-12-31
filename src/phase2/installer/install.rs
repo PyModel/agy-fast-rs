@@ -14,7 +14,7 @@ pub use super::bundle::assert_source_files_present;
 use super::install_swap::{StageReq, stage_and_swap};
 pub use super::update_cmd::run_update;
 use super::{
-    InstallerOptions, PLUGIN_NAME, agy_cli, bundle, config, doctor, is_same_entry,
+    InstallerOptions, PLUGIN_NAME, agy_cli, bundle, config, doctor, has_same_files, is_same_entry,
     is_strict_ancestor_path, lstat_safe, native_binary_path, now_epoch_ms, path_exists,
     plugin_lock, recovery, resolve_source_repo_root, rules, shims, to_compare_path,
     tool_profile_tools_or_default,
@@ -251,6 +251,12 @@ fn replace_isolated(
     quiet: bool,
     dir: &Path,
 ) -> Result<(), String> {
+    // The primary can be a link to this profile, and a link back to it would leave no files.
+    // On Windows a profile is always a copy, so a link there is still replaced.
+    let is_link = lstat_safe(dir).is_some_and(|st| st.file_type().is_symlink());
+    if has_same_files(dir, primary) && !(cfg!(windows) && is_link) {
+        return Ok(());
+    }
     if let Some(p) = dir.parent() {
         fs::create_dir_all(p).map_err(|e| format!("Failed to create dir {}: {e}", p.display()))?;
     }

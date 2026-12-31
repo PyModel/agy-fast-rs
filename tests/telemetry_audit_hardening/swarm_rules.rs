@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use agy_fast::utils::swarm_rules::{
     SWARM_RULES_EXCLUDE_END, SWARM_RULES_EXCLUDE_START, SWARM_RULES_MAX_TRACKED,
-    SWARM_RULES_STATE_FILENAME, SwarmRulesStateFile, SwarmRulesSyncOptions, SwarmRulesSyncStatus,
-    SwarmRulesTrackedEntry, sync_workspace_swarm_rules,
+    SWARM_RULES_START_MARKER, SWARM_RULES_STATE_FILENAME, SwarmRulesStateFile,
+    SwarmRulesSyncOptions, SwarmRulesSyncStatus, SwarmRulesTrackedEntry,
+    render_workspace_swarm_rules_block, sync_workspace_swarm_rules,
 };
 
 use super::runtime_cache::{hold_exclusive_lock, real_home};
@@ -76,6 +77,7 @@ async fn swarm_rules_prunes_dead_entries_and_orphaned_excludes() -> TestResult {
                 workspace_dir: dead_ws_a.to_string_lossy().into_owned(),
                 file_path: dead_ws_a.join("GEMINI.md").to_string_lossy().into_owned(),
                 created_file: true,
+                user_file: false,
                 exclude_path: Some(exclude_str.clone()),
                 exclude_entry: Some("/dead/GEMINI.md".into()),
                 updated_at: "2026-01-01T00:00:00.000Z".into(),
@@ -84,6 +86,7 @@ async fn swarm_rules_prunes_dead_entries_and_orphaned_excludes() -> TestResult {
                 workspace_dir: dead_ws_b.to_string_lossy().into_owned(),
                 file_path: dead_ws_b.join("GEMINI.md").to_string_lossy().into_owned(),
                 created_file: true,
+                user_file: false,
                 exclude_path: Some(exclude_str.clone()),
                 exclude_entry: Some("/shared/GEMINI.md".into()),
                 updated_at: "2026-01-01T00:00:00.000Z".into(),
@@ -92,6 +95,7 @@ async fn swarm_rules_prunes_dead_entries_and_orphaned_excludes() -> TestResult {
                 workspace_dir: dead_ws_c.to_string_lossy().into_owned(),
                 file_path: dead_ws_c.join("GEMINI.md").to_string_lossy().into_owned(),
                 created_file: true,
+                user_file: false,
                 exclude_path: Some(exclude_str.clone()),
                 exclude_entry: Some("/GEMINI.md".into()),
                 updated_at: "2026-01-01T00:00:00.000Z".into(),
@@ -100,6 +104,7 @@ async fn swarm_rules_prunes_dead_entries_and_orphaned_excludes() -> TestResult {
                 workspace_dir: surviving_ws.to_string_lossy().into_owned(),
                 file_path: surviving_file.to_string_lossy().into_owned(),
                 created_file: true,
+                user_file: false,
                 exclude_path: Some(exclude_str),
                 exclude_entry: Some("/shared/GEMINI.md".into()),
                 updated_at: "2026-01-01T00:00:00.000Z".into(),
@@ -108,6 +113,7 @@ async fn swarm_rules_prunes_dead_entries_and_orphaned_excludes() -> TestResult {
                 workspace_dir: partial_ws.to_string_lossy().into_owned(),
                 file_path: partial_ws.join("GEMINI.md").to_string_lossy().into_owned(),
                 created_file: true,
+                user_file: false,
                 exclude_path: None,
                 exclude_entry: None,
                 updated_at: "2026-01-01T00:00:00.000Z".into(),
@@ -202,6 +208,7 @@ async fn swarm_rules_prune_refuses_symlinked_git_info_parent() -> TestResult {
             workspace_dir: dead_ws.to_string_lossy().into_owned(),
             file_path: dead_ws.join("GEMINI.md").to_string_lossy().into_owned(),
             created_file: true,
+            user_file: false,
             exclude_path: Some(
                 victim_repo
                     .join(".git/info/exclude")
@@ -276,6 +283,7 @@ async fn swarm_rules_prune_protects_live_exclude_across_symlinked_repo_path() ->
                 workspace_dir: dead_ws_a.to_string_lossy().into_owned(),
                 file_path: dead_ws_a.join("GEMINI.md").to_string_lossy().into_owned(),
                 created_file: true,
+                user_file: false,
                 exclude_path: Some(link_exclude.clone()),
                 exclude_entry: Some("/dead/GEMINI.md".into()),
                 updated_at: "2026-01-01T00:00:00.000Z".into(),
@@ -284,6 +292,7 @@ async fn swarm_rules_prune_protects_live_exclude_across_symlinked_repo_path() ->
                 workspace_dir: dead_ws_b.to_string_lossy().into_owned(),
                 file_path: dead_ws_b.join("GEMINI.md").to_string_lossy().into_owned(),
                 created_file: true,
+                user_file: false,
                 exclude_path: Some(link_exclude),
                 exclude_entry: Some("/GEMINI.md".into()),
                 updated_at: "2026-01-01T00:00:00.000Z".into(),
@@ -390,7 +399,7 @@ async fn swarm_rules_prune_preserves_exclude_for_evicted_live_worktree() -> Test
     );
 
     let wt_gemini = wt_a.join("GEMINI.md");
-    fs::write(&wt_gemini, "# keep\n")?;
+    fs::write(&wt_gemini, render_workspace_swarm_rules_block("cli"))?;
     let info_dir = main_repo.join(".git/info");
     fs::create_dir_all(&info_dir)?;
     let exclude_path = info_dir.join("exclude");
@@ -406,6 +415,7 @@ async fn swarm_rules_prune_preserves_exclude_for_evicted_live_worktree() -> Test
             workspace_dir: dead_b.to_string_lossy().into_owned(),
             file_path: dead_b.join("GEMINI.md").to_string_lossy().into_owned(),
             created_file: true,
+            user_file: false,
             exclude_path: Some(exclude_path.to_string_lossy().into_owned()),
             exclude_entry: Some("/GEMINI.md".into()),
             updated_at: "2026-01-01T00:00:00.000Z".into(),
@@ -419,6 +429,7 @@ async fn swarm_rules_prune_preserves_exclude_for_evicted_live_worktree() -> Test
             workspace_dir: path.to_string_lossy().into_owned(),
             file_path: path.join("GEMINI.md").to_string_lossy().into_owned(),
             created_file: true,
+            user_file: false,
             exclude_path: None,
             exclude_entry: None,
             updated_at: "2026-01-01T00:00:00.000Z".into(),
@@ -530,7 +541,7 @@ async fn check_reused_workspace(shared: bool) -> TestResult {
     )?;
     let old_sibling = old_repo.join("GEMINI.md");
     if shared {
-        fs::write(&old_sibling, "# still in use\n")?;
+        fs::write(&old_sibling, render_workspace_swarm_rules_block("cli"))?;
     }
     let new_info = reused_repo.join(".git/info");
     fs::create_dir_all(&new_info)?;
@@ -548,6 +559,7 @@ async fn check_reused_workspace(shared: bool) -> TestResult {
                 workspace_dir: reused_repo.to_string_lossy().into_owned(),
                 file_path: reused_repo.join("GEMINI.md").to_string_lossy().into_owned(),
                 created_file: true,
+                user_file: false,
                 exclude_path: Some(old_exclude.to_string_lossy().into_owned()),
                 exclude_entry: Some("/GEMINI.md".into()),
                 updated_at: "2026-01-01T00:00:00.000Z".into(),
@@ -556,6 +568,7 @@ async fn check_reused_workspace(shared: bool) -> TestResult {
                 workspace_dir: dead_ws.to_string_lossy().into_owned(),
                 file_path: dead_ws.join("GEMINI.md").to_string_lossy().into_owned(),
                 created_file: true,
+                user_file: false,
                 exclude_path: Some(new_exclude.to_string_lossy().into_owned()),
                 exclude_entry: Some("/GEMINI.md".into()),
                 updated_at: "2026-01-01T00:00:00.000Z".into(),
@@ -813,3 +826,5 @@ async fn swarm_rules_lock_timeout_leaves_rules_unwritten_and_retryable() -> Test
 mod cleanup;
 #[path = "swarm_rules/registration.rs"]
 mod registration;
+#[path = "swarm_rules/replaced_file.rs"]
+mod replaced_file;

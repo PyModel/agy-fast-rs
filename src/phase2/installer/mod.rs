@@ -309,6 +309,20 @@ pub(crate) fn is_same_entry(a: &Path, b: &Path) -> bool {
     has_same_id || canonicalize_entry_compare_path(a) == canonicalize_entry_compare_path(b)
 }
 
+/// Whether both paths lead to the same directory or file, through links or not.
+#[must_use]
+pub(crate) fn has_same_files(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    let has_same_id = {
+        use std::os::unix::fs::MetadataExt;
+        let id = |path: &Path| fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()));
+        id(a).is_some_and(|a| Some(a) == id(b))
+    };
+    #[cfg(not(unix))]
+    let has_same_id = false;
+    has_same_id || fs::canonicalize(a).is_ok_and(|a| fs::canonicalize(b).is_ok_and(|b| a == b))
+}
+
 #[must_use]
 pub fn is_strict_ancestor_path(ancestor: &str, descendant: &str) -> bool {
     let rel = relative_path(Path::new(ancestor), Path::new(descendant));
@@ -549,7 +563,7 @@ mod tests {
     #[test]
     fn an_entry_is_the_same_under_every_path_but_not_through_its_own_link()
     -> Result<(), Box<dyn std::error::Error>> {
-        use super::is_same_entry;
+        use super::{has_same_files, is_same_entry};
         use std::fs;
 
         let tmp = tempfile::tempdir()?;
@@ -559,6 +573,9 @@ mod tests {
         std::os::unix::fs::symlink(&plugin, &link)?;
         assert!(is_same_entry(&plugin, &plugin));
         assert!(!is_same_entry(&plugin, &link), "a linked profile");
+        assert!(has_same_files(&plugin, &link), "a linked profile");
+        assert!(!has_same_files(&plugin, &root));
+        assert!(!has_same_files(&root.join("a"), &root.join("a")), "missing");
         assert!(!is_same_entry(&plugin, &root));
         assert!(!is_same_entry(&root.join("a"), &root.join("b")), "missing");
         // A hard link stands for the second real path that a bind mount gives a directory.
