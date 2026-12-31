@@ -6,7 +6,8 @@
 //! `PreInvocation` it injects one short system message once the searches since the last agy-fast
 //! call or reminder cross a threshold that doubles after every reminder, or when the bounded
 //! recent transcript tail shows a consecutive native `read_file` (3+) or `edit_file` (2+) streak.
-//! After three reminders, each compaction allows one more, for shell searches only (`rearm`).
+//! In a trial build, each compaction allows one more after three reminders, for shell searches only
+//! (`rearm`, `trial`).
 //! The same event carries one notice about a large context (`context_notice`). Every path fails
 //! open with `{}`: a hint must never stop or slow a turn.
 
@@ -536,9 +537,11 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
     }
     let mut t = tally(&markers);
     if t.reminders >= MAX_REMINDERS {
-        t.compacted = dir
-            .as_deref()
-            .is_some_and(|dir| compaction_is_unused(dir, conversation, payload, t.compacted));
+        // A release build also ignores the marker that an earlier trial build recorded.
+        t.compacted = trial::ENABLED
+            && dir
+                .as_deref()
+                .is_some_and(|dir| compaction_is_unused(dir, conversation, payload, t.compacted));
     }
     if is_due(t) {
         let Some(dir) = dir.as_deref() else {
@@ -554,7 +557,9 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
         let withheld = arm == Some(trial::Arm::Withheld);
         let marker = if withheld { trial::WITHHELD } else { REMINDED };
         // Use the compaction up first. If that fails, the same one could allow another reminder.
-        let position = rearm::set_baseline(dir, conversation, payload);
+        let position = trial::ENABLED
+            .then(|| rearm::set_baseline(dir, conversation, payload))
+            .flatten();
         if t.reminders >= MAX_REMINDERS && position.is_none() {
             return EMPTY.into();
         }
@@ -601,7 +606,9 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
         return EMPTY.into();
     }
     streak::save_anchor(&anchor_dir, conversation, due.next_anchor);
-    rearm::set_baseline(&anchor_dir, conversation, payload);
+    if trial::ENABLED {
+        rearm::set_baseline(&anchor_dir, conversation, payload);
+    }
     let cli = resolve_swarm_cli_command(&default_plugin_root(), None);
     let text = streak::reminder_text(due, &cli, session_lacks_mcp(payload, &markers));
     inject("routing_reminder", &text, payload, started)

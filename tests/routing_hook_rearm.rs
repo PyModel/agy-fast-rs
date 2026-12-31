@@ -1,4 +1,8 @@
-//! `routing-hook` gives one more reminder after each compaction once the first three are used.
+//! `routing-hook` of a trial build gives one more reminder after each compaction once the first
+//! three are used. A release build stops after three.
+//!
+//! The tests of the trial need such a build:
+//! `AGY_FAST_REMINDER_TRIAL=1 cargo nextest run --run-ignored all --test routing_hook_rearm`
 
 #![forbid(unsafe_code)]
 
@@ -143,6 +147,35 @@ fn log_of(cache: &Path) -> TestResult<Vec<Value>> {
 }
 
 #[test]
+fn a_release_build_stops_after_three_reminders() -> TestResult {
+    if TRIAL {
+        return Ok(());
+    }
+    let session = Session::new()?;
+    assert_eq!(session.search_times(21)?, [3, 9, 21]);
+    for _ in 0..2 {
+        session.compact()?;
+        assert_eq!(session.search_times(50)?, [0_usize; 0]);
+    }
+    // The marker of an unused compaction, which an earlier trial build recorded.
+    let markers = session.cache().join("routing").join(CONV);
+    fs::write(
+        &markers,
+        format!("{}p{}", session.markers()?, "s".repeat(50)),
+    )?;
+    assert!(!session.reminded()?);
+    assert_eq!(session.markers()?.matches(['r', 'w']).count(), 3);
+    assert_eq!(log_of(&session.cache())?, Vec::<Value>::new());
+    let baseline = session
+        .cache()
+        .join("routing")
+        .join(format!("{CONV}.compact"));
+    assert!(!baseline.exists(), "a release build does no trial work");
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a build with AGY_FAST_REMINDER_TRIAL=1"]
 fn each_compaction_allows_one_more_reminder() -> TestResult {
     let session = Session::new()?;
     // This compaction is older than the last of the first three reminders, so it allows nothing.
@@ -152,7 +185,6 @@ fn each_compaction_allows_one_more_reminder() -> TestResult {
 
     session.compact()?;
     let shown = session.reminded()?;
-    assert!(shown || TRIAL, "14 searches are past the gap of 12");
     assert_eq!(
         session.search_times(24)?,
         [0_usize; 0],
@@ -163,21 +195,17 @@ fn each_compaction_allows_one_more_reminder() -> TestResult {
     assert_eq!(markers.matches('p').count(), 1, "{markers}");
     assert_eq!(markers.matches('w').count(), usize::from(!shown));
     let log = log_of(&session.cache())?;
-    if TRIAL {
-        let row = log.first().ok_or("a trial build logs the decision")?;
-        assert_eq!(log.len(), 1);
-        assert_eq!(row["arm"], if shown { "sent" } else { "withheld" });
-        assert_eq!(row["searches"], 14);
-        assert_eq!(row["conversationId"], CONV);
-        let offset = row["offset"].as_u64().ok_or("the decision has an offset")?;
-        assert!(offset < fs::metadata(&session.transcript)?.len());
-    } else {
-        assert!(log.is_empty(), "a release build writes no trial log");
-    }
+    let row = log.first().ok_or("a trial build logs the decision")?;
+    assert_eq!(log.len(), 1);
+    assert_eq!(row["arm"], if shown { "sent" } else { "withheld" });
+    assert_eq!(row["searches"], 14);
+    assert_eq!(row["conversationId"], CONV);
+    let offset = row["offset"].as_u64().ok_or("the decision has an offset")?;
+    assert!(offset < fs::metadata(&session.transcript)?.len());
 
     // The last one was ignored, so the gap is 24 now, and 24 searches have passed.
     session.compact()?;
-    assert!(session.reminded()? || TRIAL);
+    session.reminded()?;
     assert_eq!(session.markers()?.matches(['r', 'w']).count(), 5);
     Ok(())
 }
@@ -199,6 +227,7 @@ fn a_replaced_transcript_allows_no_reminder() -> TestResult {
 }
 
 #[test]
+#[ignore = "needs a build with AGY_FAST_REMINDER_TRIAL=1"]
 fn an_unused_compaction_ends_with_its_transcript() -> TestResult {
     for delete in [false, true] {
         let session = Session::new()?;
@@ -217,8 +246,11 @@ fn an_unused_compaction_ends_with_its_transcript() -> TestResult {
         assert_eq!(markers.matches('q').count(), 1, "{markers}");
 
         session.compact()?;
-        assert!(session.reminded()? || TRIAL, "a new compaction counts");
-        assert!(session.markers()?.ends_with(['r', 'w']));
+        session.reminded()?;
+        assert!(
+            session.markers()?.ends_with(['r', 'w']),
+            "a new compaction counts"
+        );
     }
     Ok(())
 }
