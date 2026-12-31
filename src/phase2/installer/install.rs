@@ -15,8 +15,8 @@ use super::install_swap::{StageReq, stage_and_swap};
 pub use super::update_cmd::run_update;
 use super::{
     InstallerOptions, PLUGIN_NAME, agy_cli, bundle, config, doctor, is_strict_ancestor_path,
-    lstat_safe, native_binary_path, now_epoch_ms, path_exists, recovery, resolve_source_repo_root,
-    rules, shims, to_compare_path, tool_profile_tools_or_default,
+    lstat_safe, native_binary_path, now_epoch_ms, path_exists, plugin_lock, recovery,
+    resolve_source_repo_root, rules, shims, to_compare_path, tool_profile_tools_or_default,
 };
 use crate::phase2::swap_utils::{
     backup_path_for, is_locked_err, parent_or_dot, rename_with_lock_retry,
@@ -223,7 +223,7 @@ pub(super) fn rules_to_keep(dir: &Path) -> Result<Vec<rules::PreservedLocalRule>
 /// `held` is the lock of `primary`. An install with the profile as its `--target` does not take
 /// that one, so this function also takes the lock of the profile.
 pub(super) fn sync_isolated(
-    held: Option<&recovery::PluginLock>,
+    held: Option<&plugin_lock::PluginLock>,
     source: &bundle::PluginSource,
     primary: &Path,
     prefs: &config::ResolvedInstallPrefs,
@@ -234,7 +234,7 @@ pub(super) fn sync_isolated(
     if to_compare_path(dir) == to_compare_path(primary) {
         return Ok(());
     }
-    recovery::with_plugin_lock(held, dir, quiet, |lock| {
+    plugin_lock::with_plugin_lock(held, dir, plugin_lock::Operation::Install, quiet, |lock| {
         if let Some(lock) = lock {
             recovery::clean_up_interrupted_install(lock, dir, quiet)?;
         }
@@ -388,7 +388,7 @@ pub fn run_install(opts: &InstallerOptions) -> Result<(), String> {
     }
 
     let agy_probe = agy_cli::probe_agy_cli();
-    let lock = recovery::lock_plugin(&dst, opts.quiet)?;
+    let lock = plugin_lock::lock_plugin(&dst, plugin_lock::Operation::Install, opts.quiet)?;
     #[cfg(windows)]
     recovery::delete_parked_programs();
     if same_dir {
@@ -640,7 +640,7 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
         }
         return Ok(());
     }
-    let lock = recovery::lock_plugin(&dst, opts.quiet)?;
+    let lock = plugin_lock::lock_plugin(&dst, plugin_lock::Operation::Change, opts.quiet)?;
     // An install that this process waited for can have added a profile or the plugin itself.
     let (existing_iso, dst_stat) = (find_profiles(), lstat_safe(&dst));
     if dst_stat.is_some() {
@@ -650,15 +650,21 @@ pub fn run_uninstall(opts: &InstallerOptions) -> Result<(), String> {
         let _ = shims::remove_bin_shims(&dst, &opts.bin_shim_dir, opts.quiet)?;
     }
     for iso in &existing_iso {
-        recovery::with_plugin_lock(lock.as_ref(), &iso.plugin_dir, opts.quiet, |lock| {
-            guard(&iso.plugin_dir)?;
-            remove_target_path(&iso.plugin_dir, opts.quiet)
-                .map_err(|e| map_fs_err("remove", &iso.plugin_dir, &e))?;
-            if let Some(lock) = lock {
-                recovery::remove_leftovers(lock, &iso.plugin_dir);
-            }
-            Ok(())
-        })?;
+        plugin_lock::with_plugin_lock(
+            lock.as_ref(),
+            &iso.plugin_dir,
+            plugin_lock::Operation::Change,
+            opts.quiet,
+            |lock| {
+                guard(&iso.plugin_dir)?;
+                remove_target_path(&iso.plugin_dir, opts.quiet)
+                    .map_err(|e| map_fs_err("remove", &iso.plugin_dir, &e))?;
+                if let Some(lock) = lock {
+                    recovery::remove_leftovers(lock, &iso.plugin_dir);
+                }
+                Ok(())
+            },
+        )?;
         if !opts.quiet {
             println!(
                 "Removed agy-fast from {} ({})",

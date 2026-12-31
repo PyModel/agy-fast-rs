@@ -11,7 +11,7 @@ use serde_json::Value;
 use super::super::updater::{self, InstallKind, UpdateChannel, UpdateRunOptions, UpdateRunStatus};
 use super::{
     DEFAULT_REPO_URL, InstallerOptions, agy_cli, bundle, config, doctor, install,
-    is_executable_file, mcp_config, native_binary_path, path_exists, recovery, rules, shims,
+    is_executable_file, mcp_config, native_binary_path, path_exists, plugin_lock, rules, shims,
 };
 use crate::utils::fs_utils::{is_native_rust_plugin_install, resolve_path};
 
@@ -195,7 +195,7 @@ pub fn run_update_with_env_and_client(
         );
     // One lock from the first change to the last check, so that no install runs between them.
     let lock = if changes_files {
-        recovery::lock_plugin(&dst, opts.quiet)?
+        plugin_lock::lock_plugin(&dst, plugin_lock::Operation::Change, opts.quiet)?
     } else {
         None
     };
@@ -296,7 +296,7 @@ fn settle(
     dst: &Path,
     opts: &InstallerOptions,
     prefs: &config::ResolvedInstallPrefs,
-    lock: Option<&recovery::PluginLock>,
+    lock: Option<&plugin_lock::PluginLock>,
 ) -> Result<(), String> {
     if !matches!(status, UpdateRunStatus::Updated | UpdateRunStatus::UpToDate) {
         return Ok(());

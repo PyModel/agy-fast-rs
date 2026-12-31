@@ -24,7 +24,9 @@ use super::types::{
     AutoUpdateMode, InstallKind, NATIVE_RELEASES_URL, UpdateRunOptions, UpdateRunResult,
     UpdateRunStatus, UpdateState, UpdateStatePatch,
 };
-use super::{current_env, get_updater_paths, is_global_plugin_dir, now_epoch_ms, now_iso};
+use super::{
+    current_env, get_updater_paths, is_global_plugin_dir, now_epoch_ms, now_iso, plugins_dir_of,
+};
 
 pub(crate) const SKIPPED_BY_USER: &str = "skipped by user";
 /// Why a release that changes the prompt waits. The next background check knows it by this text.
@@ -66,6 +68,56 @@ fn manual_repo_migration_hint(plugin_dir: &Path, allow_global_hint: bool) -> Str
 /// Holds the lock file open. The system releases the lock when the process ends, also after a kill.
 pub(crate) struct UpdateLockGuard {
     file: File,
+    #[cfg(unix)]
+    path: PathBuf,
+}
+
+impl UpdateLockGuard {
+    /// Whether the path still names the locked file.
+    ///
+    /// After someone deletes the file or its directory, the next process creates and locks a new
+    /// one, and then two processes hold "the" lock. Check this right before a change that needs the
+    /// lock.
+    #[cfg(unix)]
+    pub(crate) fn is_current(&self) -> bool {
+        fs::symlink_metadata(&self.path).is_ok_and(|named| self.is_file_of(&named))
+    }
+
+    #[cfg(unix)]
+    fn is_file_of(&self, named: &fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let id = |meta: &fs::Metadata| (meta.dev(), meta.ino());
+        self.file
+            .metadata()
+            .is_ok_and(|held| id(&held) == id(named))
+    }
+
+    /// Whether this is the lock of the directory `dir`. One directory can have several paths, and a
+    /// process that does not see that would wait for itself.
+    #[cfg(unix)]
+    pub(crate) fn is_lock_of_dir(&self, dir: &Path) -> bool {
+        fs::metadata(dir).is_ok_and(|named| self.is_file_of(&named))
+    }
+
+    /// Windows has no such lock, see [`lock_plugins_dir`].
+    #[cfg(not(unix))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the Unix version compares the file of this guard"
+    )]
+    pub(crate) const fn is_lock_of_dir(&self, _: &Path) -> bool {
+        false
+    }
+
+    /// Windows deletes neither the file nor its directory while [`open_locked`] shares nothing.
+    #[cfg(not(unix))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the Unix version compares the file of this guard"
+    )]
+    pub(crate) const fn is_current(&self) -> bool {
+        true
+    }
 }
 
 impl Drop for UpdateLockGuard {
@@ -188,18 +240,79 @@ pub(crate) fn acquire_lock_for_paths(
 
 fn acquire_lock_with_dir(
     lock_path: &Path,
-    ensure_dir: impl FnOnce(&Path) -> Result<PathBuf, String>,
+    ensure_dir: impl Fn(&Path) -> Result<PathBuf, String>,
 ) -> Result<Option<UpdateLockGuard>, String> {
-    if let Some(parent) = lock_path.parent() {
-        ensure_dir(parent)?;
+    // Someone can delete the directory at any step. On Windows only a failure is left to repeat,
+    // and `open_locked` already does that.
+    const ATTEMPTS: u32 = if cfg!(unix) { 5 } else { 1 };
+    let attempt = || {
+        if let Some(parent) = lock_path.parent() {
+            ensure_dir(parent)?;
+        }
+        open_locked(lock_path)
+            .map_err(|e| format!("the lock file {} is not usable: {e}", lock_path.display()))
+    };
+    let mut failure = None;
+    for _ in 0..ATTEMPTS {
+        match attempt() {
+            Ok(None) => return Ok(None),
+            Ok(Some(mut file)) => {
+                // The open file is the lock. Its text only names the owner, so a full disk does
+                // not matter.
+                let _ = write_owner(&mut file, std::process::id());
+                let guard = UpdateLockGuard {
+                    file,
+                    #[cfg(unix)]
+                    path: lock_path.to_path_buf(),
+                };
+                if guard.is_current() {
+                    return Ok(Some(guard));
+                }
+                failure = None;
+            }
+            Err(e) => failure = Some(e),
+        }
     }
-    let locked = open_locked(lock_path)
-        .map_err(|e| format!("the lock file {} is not usable: {e}", lock_path.display()))?;
-    Ok(locked.map(|mut file| {
-        // The open file is the lock. Its text only names the owner, so a full disk does not matter.
-        let _ = write_owner(&mut file, std::process::id());
-        UpdateLockGuard { file }
-    }))
+    // Without an error, the file changed each time, so other processes are at work.
+    failure.map_or(Ok(None), Err)
+}
+
+/// Locks the directory that contains the plugin directory. `Ok(None)` means that another process
+/// holds that lock.
+///
+/// The lock files are in the cache directory, which a user can delete during an install. This
+/// second lock is on a directory that cannot go away without the plugin itself. It also makes two
+/// plugins in the same directory wait for each other, which a short operation can afford.
+///
+/// # Errors
+///
+/// Fails when the directory does not exist, when it belongs to another user, who could then block
+/// this one, or when its file system has no such locks. The lock files are then the only
+/// protection. That is always so on Windows, which does not delete a held lock file.
+#[cfg(unix)]
+pub(crate) fn lock_plugins_dir(dir: &Path) -> io::Result<Option<UpdateLockGuard>> {
+    use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
+    use rustix::io::Errno;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let file = File::from(open(dir, flags, Mode::empty())?);
+    if !crate::utils::fs_utils::is_owned_by_current_user(&file.metadata()?) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {
+            let path = dir.to_path_buf();
+            let guard = UpdateLockGuard { file, path };
+            // Something else can be at the path by now. The caller then tries again.
+            Ok(guard.is_lock_of_dir(dir).then_some(guard))
+        }
+        Err(Errno::WOULDBLOCK) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn lock_plugins_dir(_: &Path) -> io::Result<Option<UpdateLockGuard>> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 #[optimize(size)]
@@ -236,8 +349,15 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
             None,
         );
     }
-    let lock_guard = match acquire_lock_for_paths(&paths, &paths.lock_file) {
-        Ok(Some(g)) => g,
+    let locks = acquire_lock_for_paths(&paths, &paths.lock_file).map(|file_lock| {
+        let file_lock = file_lock?;
+        match plugins_dir_of(&plugin_dir).map(|dir| lock_plugins_dir(&dir)) {
+            Some(Ok(dir_lock)) => Some((Some(dir_lock?), file_lock)),
+            Some(Err(_)) | None => Some((None, file_lock)),
+        }
+    });
+    let locks = match locks {
+        Ok(Some(locks)) => locks,
         Ok(None) => {
             return UpdateRunResult::simple(
                 UpdateRunStatus::SkippedLocked,
@@ -317,7 +437,7 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
                     &ts,
                     Some(latest.clone()),
                     &remote,
-                    tags,
+                    tags.clone(),
                     None,
                     saved.skip_is_spent(&cur, conversion_incomplete),
                 ))
@@ -391,7 +511,7 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
                     &ts,
                     remote.version.clone(),
                     &remote,
-                    tags,
+                    tags.clone(),
                     Some((kind, reason)),
                     is_outdated || saved.skip_is_spent(&cur, conversion_incomplete),
                 ))
@@ -534,6 +654,44 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
             )
         }
     };
-    drop(lock_guard);
+    drop(locks);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_is_current_only_while_its_path_names_the_locked_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let lock = home.path().join("cache/state.lock");
+        let held = acquire_lock(&lock)?.ok_or("the lock is not free")?;
+        assert!(held.is_current());
+        std::fs::remove_file(&lock)?;
+        assert!(!held.is_current(), "deleted");
+        let next = acquire_lock(&lock)?.ok_or("the new lock is not free")?;
+        assert!(!held.is_current(), "replaced");
+        assert!(next.is_current());
+        Ok(())
+    }
+
+    /// The reason why only Unix needs `is_current`.
+    #[cfg(windows)]
+    #[test]
+    fn windows_keeps_the_directory_of_a_held_lock() -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let dir = home.path().join("cache");
+        let lock = dir.join("state.lock");
+        let held = acquire_lock(&lock)?.ok_or("the lock is not free")?;
+        assert!(std::fs::remove_file(&lock).is_err());
+        assert!(std::fs::remove_dir_all(&dir).is_err());
+        assert!(std::fs::rename(&dir, home.path().join("moved")).is_err());
+        assert!(acquire_lock(&lock)?.is_none());
+        drop(held);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
 }

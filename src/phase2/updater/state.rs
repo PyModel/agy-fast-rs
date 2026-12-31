@@ -33,6 +33,8 @@ const STATE_LOCK_WAIT: Duration = Duration::from_secs(10);
 /// The host ends a session start after 5 seconds, and the hook can write twice.
 const HOOK_STATE_LOCK_WAIT: Duration = Duration::from_millis(500);
 const LOCK_BACKOFF_MS: &[u64] = &[1, 2, 5, 10];
+/// A turn is lost only when someone deletes the lock file during it, which does not go on for long.
+const MAX_TURNS: usize = 5;
 
 #[must_use]
 pub fn parse_auto_update_mode(raw: &str) -> Option<AutoUpdateMode> {
@@ -180,11 +182,23 @@ pub(crate) fn write_updater_config_map(
     }
     create_strict_dir_0700(dir, &owned)
         .ok_or_else(|| format!("Refusing to write unsafe cache dir: {}", dir.display()))?;
-    // `config.lock` is strictly a leaf lock (never held across `state.lock` or `update.lock`),
-    // serializing the entire read-modify-write of `config.json` without deadlock risk.
-    let _turn = lock_config(&paths, STATE_LOCK_WAIT)?;
-    let cfg_file = paths.config_file;
-    if let Some(st) = lstat_safe(&cfg_file)
+    let map = change_config_map(&paths, |map| {
+        for (k, v) in patch {
+            if v.is_null() {
+                map.shift_remove(k);
+            } else {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+        for k in delete_keys {
+            map.shift_remove(*k);
+        }
+    })?;
+    Ok((paths.config_file, map))
+}
+
+fn read_config_for_change(cfg_file: &Path) -> Result<Map<String, Value>, String> {
+    if let Some(st) = lstat_safe(cfg_file)
         && !is_safe_owned_entry(&st, "file")
     {
         return Err(format!(
@@ -192,35 +206,48 @@ pub(crate) fn write_updater_config_map(
             cfg_file.display()
         ));
     }
-    let mut map = match read_regular_file_nofollow_bounded(&cfg_file, MAX_UPDATER_JSON_BYTES, true)
-    {
-        Ok(b) => std::str::from_utf8(&b)
+    match read_regular_file_nofollow_bounded(cfg_file, MAX_UPDATER_JSON_BYTES, true) {
+        Ok(b) => Ok(std::str::from_utf8(&b)
             .ok()
             .and_then(|s| {
                 serde_json::from_str::<Value>(s.strip_prefix('\u{feff}').unwrap_or(s)).ok()
             })
             .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
-        Err(e) => {
-            return Err(format!(
-                "Refusing to read unsafe or oversized config {}: {e}",
-                cfg_file.display()
-            ));
-        }
-    };
-    for (k, v) in patch {
-        if v.is_null() {
-            map.shift_remove(k);
-        } else {
-            map.insert(k.clone(), v.clone());
+            .unwrap_or_default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) => Err(format!(
+            "Refusing to read unsafe or oversized config {}: {e}",
+            cfg_file.display()
+        )),
+    }
+}
+
+/// Reads, edits and writes `config.json` in one turn, and starts again when the lock file was
+/// deleted meanwhile, because another process can then have a turn too.
+///
+/// `config.lock` is strictly a leaf lock (never held across `state.lock` or `update.lock`), so this
+/// cannot deadlock.
+fn change_config_map(
+    paths: &UpdaterPaths,
+    mut edit: impl FnMut(&mut Map<String, Value>),
+) -> Result<Map<String, Value>, String> {
+    for _ in 0..MAX_TURNS {
+        let turn = lock_config(paths, STATE_LOCK_WAIT)?;
+        let mut map = read_config_for_change(&paths.config_file)?;
+        edit(&mut map);
+        if turn.is_current() {
+            write_private_json(&paths.config_file, &map)?;
+            return Ok(map);
         }
     }
-    for k in delete_keys {
-        map.shift_remove(*k);
-    }
-    write_private_json(&cfg_file, &map)?;
-    Ok((cfg_file, map))
+    Err(lost_turns(&paths.config_file))
+}
+
+fn lost_turns(file: &Path) -> String {
+    format!(
+        "The lock of {} was deleted again and again, so nothing was saved. Try again.",
+        file.display()
+    )
 }
 
 pub fn write_updater_config(
@@ -327,15 +354,16 @@ fn write_state_within(
     env: &EnvMap,
     plugin_dir: Option<&Path>,
 ) -> Result<UpdateState, String> {
-    change_state_within(wait, env, plugin_dir, |_| Some(patch)).map(|(state, _)| state)
+    change_state_within(wait, env, plugin_dir, move |_| Some(patch.clone())).map(|(state, _)| state)
 }
 
 /// The same for a change that depends on what is saved. `decide` sees the state after this process
-/// has its turn, so a choice that the user has just saved counts.
+/// has its turn, so a choice that the user has just saved counts. It runs again when the turn is
+/// lost.
 pub(crate) fn change_update_state(
     env: &EnvMap,
     plugin_dir: Option<&Path>,
-    decide: impl FnOnce(&UpdateState) -> Option<UpdateStatePatch>,
+    decide: impl FnMut(&UpdateState) -> Option<UpdateStatePatch>,
 ) -> Result<(), String> {
     change_state_within(STATE_LOCK_WAIT, env, plugin_dir, decide).map(drop)
 }
@@ -345,20 +373,27 @@ fn change_state_within(
     wait: Duration,
     env: &EnvMap,
     plugin_dir: Option<&Path>,
-    decide: impl FnOnce(&UpdateState) -> Option<UpdateStatePatch>,
+    mut decide: impl FnMut(&UpdateState) -> Option<UpdateStatePatch>,
 ) -> Result<(UpdateState, bool), String> {
     let paths = get_updater_paths(env, plugin_dir);
-    let _turn = lock_state(&paths, wait)?;
-    // A link in `plugin_dir` can change, so the path is resolved only once.
-    let mut merged = read_state_file(&paths.state_file);
-    let Some(patch) = decide(&merged) else {
-        return Ok((merged, false));
-    };
-    patch.apply_to(&mut merged);
-    write_private_json_with_dir(&paths.state_file, &merged, |dir| {
-        ensure_updater_state_dir(&paths, dir)
-    })?;
-    Ok((merged, true))
+    let deadline = Instant::now() + wait;
+    for _ in 0..MAX_TURNS {
+        let turn = lock_state(&paths, deadline.saturating_duration_since(Instant::now()))?;
+        // A link in `plugin_dir` can change, so the path is resolved only once.
+        let mut merged = read_state_file(&paths.state_file);
+        let Some(patch) = decide(&merged) else {
+            return Ok((merged, false));
+        };
+        patch.apply_to(&mut merged);
+        // Another process can have a turn too when the lock file was deleted meanwhile.
+        if turn.is_current() {
+            write_private_json_with_dir(&paths.state_file, &merged, |dir| {
+                ensure_updater_state_dir(&paths, dir)
+            })?;
+            return Ok((merged, true));
+        }
+    }
+    Err(lost_turns(&paths.state_file))
 }
 
 pub fn skip_update_version(
@@ -791,6 +826,57 @@ mod tests {
         let state = write_update_state(attempt(), &env, None)?;
         assert_eq!(state.last_check_attempt_at.as_deref(), Some("now"));
         assert_eq!(state.skipped_version.as_deref(), Some("0.9.3"));
+        Ok(())
+    }
+
+    /// Someone deletes the cache during a turn, and another process saves something in a new turn.
+    #[cfg(unix)]
+    #[test]
+    fn a_turn_whose_lock_file_was_deleted_does_not_overwrite_the_next_turn()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::tempdir()?;
+        let mut env = EnvMap::new();
+        let text = home.path().to_string_lossy().into_owned();
+        env.insert("HOME".into(), text.clone());
+        env.insert("USERPROFILE".into(), text);
+        let paths = get_updater_paths(&env, None);
+        let mut turns = 0;
+        let mut other = Ok(());
+        change_update_state(&env, None, |_| {
+            turns += 1;
+            if turns == 1 {
+                other = std::fs::remove_dir_all(&paths.cache_dir)
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| skip_update_version("0.9.3", &env, None).map(drop));
+            }
+            Some(UpdateStatePatch {
+                last_check_at: Some(Some("now".into())),
+                ..UpdateStatePatch::default()
+            })
+        })?;
+        other?;
+        let state = read_update_state(&env, None);
+        assert_eq!(state.last_check_at.as_deref(), Some("now"));
+        assert_eq!(state.skipped_version.as_deref(), Some("0.9.3"));
+        assert_eq!(turns, 2);
+
+        let mut turns = 0;
+        let mut other = Ok(());
+        change_config_map(&paths, |map| {
+            turns += 1;
+            if turns == 1 {
+                let patch = Map::from_iter([("channel".to_owned(), Value::from("main"))]);
+                other = std::fs::remove_dir_all(&paths.cache_dir)
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| write_updater_config(&patch, &env).map(drop));
+            }
+            map.insert("toolProfile".into(), "full".into());
+        })?;
+        other?;
+        let config = read_updater_config(&env);
+        assert_eq!(config.channel.as_deref(), Some("main"));
+        assert_eq!(config.tool_profile.as_deref(), Some("full"));
+        assert_eq!(turns, 2);
         Ok(())
     }
 

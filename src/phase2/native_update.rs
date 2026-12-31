@@ -575,7 +575,7 @@ pub(crate) fn apply_native_release_update(
             &applied_from,
             &next_ver,
             ctx.remote,
-            known,
+            known.clone(),
             saved.skip_is_spent(&next_ver, false),
         ))
     });
