@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### ⚠ BREAKING CHANGES
 
-* **dashboard:** exit cleanly when stdout readers close early ([#120](https://github.com/PyModel/agy-fast-rs/issues/120))
+* **dashboard:** `agy-fast dashboard --json`, `--help` and `--export` now exit 0 when a downstream reader closes the pipe early. If stdout reports another error, the command exits 1. If your script needs a complete JSON report, capture the full output before filtering it. ([#120](https://github.com/PyModel/agy-fast-rs/pull/120))
 
 ### Bug Fixes
 
