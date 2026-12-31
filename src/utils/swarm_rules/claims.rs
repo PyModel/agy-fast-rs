@@ -1,6 +1,7 @@
 //! What the state says that agy-fast made: the rules file and its Git exclusion. A claim ends when
 //! the file at that path is not from agy-fast anymore.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -138,31 +139,34 @@ pub(super) fn is_in_index(root: &Path, file: &Path) -> bool {
     let Ok(rel) = file.strip_prefix(root) else {
         return false;
     };
+    // Git finds a tracked `gemini.md` for `GEMINI.md` where both names are the same file.
+    let is_case_folded = cfg!(any(target_os = "windows", target_os = "macos"));
+    let mut pathspec = OsString::from(if is_case_folded {
+        ":(top,literal,icase)"
+    } else {
+        ":(top,literal)"
+    });
+    pathspec.push(to_posix_path(rel));
+    // A Git hook of another repository can set the variables of Git, such as `GIT_DIR`.
+    let env = with_non_interactive_git_env(None)
+        .into_iter()
+        .filter(|(key, _)| !key.to_ascii_uppercase().starts_with("GIT_"));
     let mut git = Command::new("git");
     git.args(HARDENED_GIT_CONFIG_ARGS)
-        .args(["--literal-pathspecs", "-C"])
+        .arg("-C")
         .arg(root)
         .args(["ls-files", "--error-unmatch", "--"])
-        .arg(rel)
+        .arg(pathspec)
         .env_clear()
-        .envs(with_non_interactive_git_env(None));
-    // A hook of another repository sets these, and Git would read the index of that one.
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_PREFIX",
-    ] {
-        git.env_remove(key);
-    }
+        .envs(env)
+        .env("GIT_TERMINAL_PROMPT", "0");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         git.creation_flags(CREATE_NO_WINDOW);
     }
-    spawn_and_capture(&mut git, None, Duration::from_secs(2), "git")
+    spawn_and_capture(&mut git, None, Duration::from_secs(10), "git")
         .is_ok_and(|out| out.status.success())
 }
 

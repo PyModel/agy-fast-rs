@@ -10,7 +10,7 @@ use agy_fast::utils::swarm_rules::{
     SWARM_RULES_EXCLUDE_END, SWARM_RULES_EXCLUDE_START, SWARM_RULES_MAX_TRACKED,
     SWARM_RULES_START_MARKER, SWARM_RULES_STATE_FILENAME, SwarmRulesStateFile,
     SwarmRulesSyncOptions, SwarmRulesSyncStatus, SwarmRulesTrackedEntry,
-    sync_workspace_swarm_rules,
+    render_workspace_swarm_rules_block, sync_workspace_swarm_rules,
 };
 
 use super::runtime_cache::{hold_exclusive_lock, real_home};
@@ -399,7 +399,7 @@ async fn swarm_rules_prune_preserves_exclude_for_evicted_live_worktree() -> Test
     );
 
     let wt_gemini = wt_a.join("GEMINI.md");
-    fs::write(&wt_gemini, "# keep\n")?;
+    fs::write(&wt_gemini, render_workspace_swarm_rules_block("cli"))?;
     let info_dir = main_repo.join(".git/info");
     fs::create_dir_all(&info_dir)?;
     let exclude_path = info_dir.join("exclude");
@@ -541,7 +541,7 @@ async fn check_reused_workspace(shared: bool) -> TestResult {
     )?;
     let old_sibling = old_repo.join("GEMINI.md");
     if shared {
-        fs::write(&old_sibling, "# still in use\n")?;
+        fs::write(&old_sibling, render_workspace_swarm_rules_block("cli"))?;
     }
     let new_info = reused_repo.join(".git/info");
     fs::create_dir_all(&new_info)?;

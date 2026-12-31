@@ -407,12 +407,20 @@ async fn swarm_rules_keep_the_text_next_to_a_stray_marker() -> TestResult {
             assert!(now.contains("my notes"), "{text:?} became {now:?}");
             assert_eq!(now.contains("more"), text.contains("more"), "{now:?}");
         }
-        let out = f.disable()?;
-        assert!(out.status.success(), "{out:?}");
-        let left = fs::read_to_string(f.gemini())?;
-        assert!(left.contains("my notes"), "{text:?} became {left:?}");
-        assert_eq!(left.contains("more"), text.contains("more"), "{left:?}");
-        assert!(!left.contains("agy-fast-mcp"), "{left:?}");
+        // The user turns the setting off, on and off again.
+        for is_on in [false, true, false] {
+            if is_on {
+                fs::write(f.cache.join("config.json"), r#"{"swarmRules":true}"#)?;
+                sync_workspace_swarm_rules(&f.options).await;
+            } else {
+                let out = f.disable()?;
+                assert!(out.status.success(), "{out:?}");
+            }
+            let left = fs::read_to_string(f.gemini())?;
+            assert!(left.contains("my notes"), "{text:?} became {left:?}");
+            assert_eq!(left.contains("more"), text.contains("more"), "{left:?}");
+            assert_eq!(left.contains("agy-fast-mcp"), is_on, "{left:?}");
+        }
     }
     Ok(())
 }
@@ -429,5 +437,65 @@ async fn swarm_rules_keep_the_exclusions_below_a_stray_marker() -> TestResult {
     assert!(left.starts_with(stray.trim_end()), "{left:?}");
     assert!(!left.contains("/GEMINI.md"), "{left:?}");
     assert!(!left.contains(SWARM_RULES_EXCLUDE_END), "{left:?}");
+    Ok(())
+}
+
+/// The worktree of the created file is gone. The file in the main one is not from agy-fast.
+#[tokio::test]
+async fn swarm_rules_cleanup_ends_when_only_files_of_the_user_are_left() -> TestResult {
+    for (is_tracked, name) in [
+        (true, "GEMINI.md"),
+        (true, "gemini.md"),
+        (false, "GEMINI.md"),
+    ] {
+        // The other name is the same file only where names are not case-sensitive.
+        if name == "gemini.md" && !cfg!(any(windows, target_os = "macos")) {
+            continue;
+        }
+        let f = with_created_file().await?;
+        let other = f.home.join("other");
+        add_worktree(&f, &other)?;
+        let out = f.disable()?;
+        assert!(out.status.success(), "{out:?}");
+        fs::remove_file(other.join("GEMINI.md"))?;
+        fs::write(f.options.workspace_dir.join(name), "my notes\n")?;
+        if is_tracked {
+            let mut add = git_cmd(&f.options.workspace_dir, &f.home);
+            assert!(add.args(["add", "-f", name]).status()?.success());
+        }
+        fs::write(f.cache.join("config.json"), r#"{"swarmRules":true}"#)?;
+        assert_eq!(f.sync_in(&other).await?, SwarmRulesSyncStatus::Created);
+        assert!(excludes(&f)?.contains("/GEMINI.md"));
+
+        fs::remove_dir_all(&other)?;
+        let out = f.disable()?;
+        assert!(out.status.success(), "{is_tracked} {name}: {out:?}");
+        assert!(!excludes(&f)?.contains("/GEMINI.md"));
+        assert!(!f.state().exists());
+        assert_eq!(fs::read_to_string(f.gemini())?, "my notes\n");
+    }
+    Ok(())
+}
+
+/// The line is for a worktree of another home, and its volume is away.
+#[tokio::test]
+async fn swarm_rules_cleanup_keeps_a_line_for_a_volume_that_is_away() -> TestResult {
+    for is_recorded in [true, false] {
+        let f = with_created_file().await?;
+        let volume = f.home.join("volume");
+        fs::create_dir(&volume)?;
+        add_worktree(&f, &volume.join("other"))?;
+        fs::rename(&volume, f.home.join("away"))?;
+        if !is_recorded {
+            let mut state: SwarmRulesStateFile = serde_json::from_slice(&fs::read(f.state())?)?;
+            state.entries[0].exclude_path = None;
+            state.entries[0].exclude_entry = None;
+            fs::write(f.state(), serde_json::to_string(&state)?)?;
+        }
+        let out = f.disable()?;
+        assert!(out.status.success(), "{out:?}");
+        assert!(excludes(&f)?.contains("/GEMINI.md"), "{is_recorded}");
+        assert!(!f.gemini().exists());
+    }
     Ok(())
 }

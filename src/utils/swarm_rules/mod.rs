@@ -15,7 +15,7 @@ pub(crate) use claims::managed_exclusion_of;
 use claims::{forget_created_file, has_rules_block, release_replaced_file};
 pub use git::ensure_git_info_exclude_entry;
 pub(crate) use git::{
-    GitExcludeLockError, has_live_worktree_using_exclude_entry, has_worktree_with_rules_block,
+    GitExcludeLockError, has_live_worktree_using_exclude_entry, is_needed_after_cleanup,
     is_safe_git_exclude_path, strip_exclude_entry, try_lock_git_exclude,
 };
 use git::{TrackedState, is_git_tracked_file, resolve_git_repo_info};
@@ -522,8 +522,9 @@ pub fn strip_marked_block(
     strip_span(existing, start, end)
 }
 
-/// Removes every rules block. The blocks are the ones in `existing`: a removal can put two stray
-/// markers next to each other, and the text between them is not a block.
+/// Removes every rules block. The blocks are the ones in `existing`: a removal can leave a stray
+/// start marker above a stray end marker, and the text between them is not a block. These markers
+/// go too, because the next look at the file would take them for one.
 #[must_use]
 pub(crate) fn strip_rules_blocks(existing: &str) -> StripMarkedResult {
     let mut spans = Vec::new();
@@ -543,6 +544,17 @@ pub(crate) fn strip_rules_blocks(existing: &str) -> StripMarkedResult {
     // From the last one, so that the positions of the others stay valid.
     for (start, end) in spans.into_iter().rev() {
         result = strip_span(&result.content, start, end);
+    }
+    let markers = [SWARM_RULES_START_MARKER, SWARM_RULES_END_MARKER];
+    if result.removed && find_marked_span(&result.content, markers[0], markers[1]).is_some() {
+        result.content = result
+            .content
+            .split_inclusive('\n')
+            .filter(|line| !markers.contains(&line.trim()))
+            .collect::<String>()
+            .replace(markers[0], "")
+            .replace(markers[1], "");
+        result.is_empty = result.content.trim().is_empty();
     }
     result
 }

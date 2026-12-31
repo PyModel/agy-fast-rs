@@ -29,9 +29,8 @@ use crate::utils::swarm_rules::{
     GitExcludeLockError, SWARM_RULES_END_MARKER, SWARM_RULES_EXCLUDE_END,
     SWARM_RULES_EXCLUDE_START, SWARM_RULES_START_MARKER, SWARM_RULES_STATE_FILENAME,
     SwarmRulesLock, SwarmRulesLockError, has_live_worktree_using_exclude_entry,
-    has_worktree_with_rules_block, is_safe_git_exclude_path, managed_exclusion_of,
-    strip_exclude_entry, strip_marked_block, strip_rules_blocks, try_acquire_swarm_rules_lock,
-    try_lock_git_exclude,
+    is_needed_after_cleanup, is_safe_git_exclude_path, managed_exclusion_of, strip_exclude_entry,
+    strip_marked_block, strip_rules_blocks, try_acquire_swarm_rules_lock, try_lock_git_exclude,
 };
 
 type GeminiHomeEnv = HashMap<String, String>;
@@ -589,7 +588,7 @@ fn clean_tracked_entry(entry: &Value, s: &mut SwarmCleanupSummary) -> Result<Vec
             if occupied
                 && let Some(fp) = file
                 && !item.is_empty()
-                && has_worktree_with_rules_block(ep, item, fp)
+                && is_needed_after_cleanup(ep, item, fp)
             {
                 return Ok(left_in_place);
             }
@@ -628,7 +627,8 @@ mod tests {
         let exclude = root.join(".git/info/exclude");
         fs::create_dir_all(root.join(".git/info"))?;
         fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n")?;
-        fs::write(&sibling, "in use")?;
+        let block = crate::utils::swarm_rules::render_workspace_swarm_rules_block("cli");
+        fs::write(&sibling, &block)?;
         fs::write(
             &exclude,
             format!("*.log\n{SWARM_RULES_EXCLUDE_START}\n/GEMINI.md\n{SWARM_RULES_EXCLUDE_END}\n"),
@@ -646,7 +646,7 @@ mod tests {
         )?;
         assert_eq!(cleanup_tracked_home(&home)?.remaining_entries, 1);
         assert!(fs::read_to_string(&exclude)?.contains("/GEMINI.md"));
-        assert_eq!(fs::read_to_string(&sibling)?, "in use");
+        assert_eq!(fs::read_to_string(&sibling)?, block);
         fs::remove_file(sibling)?;
         assert_eq!(cleanup_tracked_home(&home)?.cleaned_excludes, 1);
         assert_eq!(fs::read_to_string(exclude)?.trim(), "*.log");

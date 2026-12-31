@@ -507,19 +507,14 @@ fn main_worktree_of(git_common_dir: &Path) -> MainWorktree {
     found
 }
 
-pub(crate) fn has_live_worktree_using_exclude_entry(exclude_path: &Path, entry: &str) -> bool {
-    has_worktree_file(exclude_path, entry, None, |_, file| {
-        path_present_or_unreadable(file)
-    })
+/// Whether the exclusion hides `file`, in the worktree at `root`, for agy-fast: the file has the
+/// managed block and Git does not track it. The line may not hide a file of the user.
+fn needs_exclusion(root: &Path, file: &Path) -> bool {
+    path_present_or_unreadable(file) && !is_file_of_user(file) && !is_in_index(root, file)
 }
 
-/// Whether a worktree still has a file with the managed block, after the cleanup of `file`. Another
-/// record, of this Gemini home or of another one, then still uses the exclusion.
-pub(crate) fn has_worktree_with_rules_block(exclude_path: &Path, entry: &str, file: &Path) -> bool {
-    let main = main_worktree_with(file).or_else(|| file.parent().map(Path::to_path_buf));
-    has_worktree_file(exclude_path, entry, main, |root, file| {
-        path_present_or_unreadable(file) && !is_file_of_user(file) && !is_in_index(root, file)
-    })
+pub(crate) fn has_live_worktree_using_exclude_entry(exclude_path: &Path, entry: &str) -> bool {
+    has_worktree_file(exclude_path, entry, None, needs_exclusion)
 }
 
 /// The root of the main worktree, if `file` is in it. The Git folder does not always name it, for
@@ -530,18 +525,34 @@ fn main_worktree_with(file: &Path) -> Option<PathBuf> {
         .map(|info| info.repo_root)
 }
 
-/// Whether the exclusion can still cover a file in another worktree than the one of `own_file`.
-/// A worktree on a volume that is away counts, because its file comes back with the volume. Its root
-/// is then missing, or an empty mount point without `.git`.
+/// Whether another worktree than the one of `own_file` needs the exclusion.
 pub(super) fn has_other_worktree_using_exclude_entry(
     target: &ExcludeEntryResult,
     own_file: &Path,
 ) -> bool {
-    let own = path_compare_key(&own_file.to_string_lossy());
     let main = main_worktree_with(own_file);
-    has_worktree_file(&target.exclude_path, &target.entry, main, |root, file| {
+    is_needed_elsewhere(&target.exclude_path, &target.entry, own_file, main)
+}
+
+/// The same after the cleanup of `file`. The record of the other file, of this Gemini home or of
+/// another one, then removes the line. Without a known main worktree, only the linked ones count.
+pub(crate) fn is_needed_after_cleanup(exclude_path: &Path, entry: &str, file: &Path) -> bool {
+    let main = main_worktree_with(file).or_else(|| file.parent().map(Path::to_path_buf));
+    is_needed_elsewhere(exclude_path, entry, file, main)
+}
+
+/// A worktree on a volume that is away counts, because its file comes back with the volume. Its root
+/// is then missing, or an empty mount point without `.git`.
+fn is_needed_elsewhere(
+    exclude_path: &Path,
+    entry: &str,
+    own_file: &Path,
+    main: Option<PathBuf>,
+) -> bool {
+    let own = path_compare_key(&own_file.to_string_lossy());
+    has_worktree_file(exclude_path, entry, main, |root, file| {
         path_compare_key(&file.to_string_lossy()) != own
-            && ((path_present_or_unreadable(file) && !is_in_index(root, file))
+            && (needs_exclusion(root, file)
                 || (!path_present_or_unreadable(&root.join(".git"))
                     && (path_present_or_unreadable(root) || !is_deleted_dir(root))))
     })
@@ -869,7 +880,8 @@ mod tests {
             &exclude,
             "/GEMINI.md"
         ));
-        std::fs::write(main.join("GEMINI.md"), "rules\n")?;
+        let block = crate::utils::swarm_rules::render_workspace_swarm_rules_block("cli");
+        std::fs::write(main.join("GEMINI.md"), block)?;
         assert!(has_live_worktree_using_exclude_entry(
             &exclude,
             "/GEMINI.md"
