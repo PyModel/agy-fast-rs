@@ -15,6 +15,11 @@ use crate::utils::workspace_cache::{is_racy_mtime, lock_recover, now_ms_u128};
 
 const MAX_GIT_CONFIG_BYTES: u64 = 256 * 1024;
 
+/// Whether every change of a file changes its fingerprint. Stable Rust does not report the change
+/// time of a file on Windows, and a copy over a file can keep its size and all other times. The
+/// configuration is a small file, so it is read each time there.
+const FINGERPRINT_SHOWS_EVERY_CHANGE: bool = cfg!(unix);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GlobalConfigInputs {
     home: Option<PathBuf>,
@@ -172,17 +177,18 @@ fn resolve_configured_excludes_file(
         configs[0].as_deref().and_then(stat_config_fingerprint),
         configs[1].as_deref().and_then(stat_config_fingerprint),
     ];
-    let has_racy = fingerprints
-        .iter()
-        .flatten()
-        .any(|&fp| is_racy_mtime(fp, now_ms));
+    let cacheable = FINGERPRINT_SHOWS_EVERY_CHANGE
+        && !fingerprints
+            .iter()
+            .flatten()
+            .any(|&fp| is_racy_mtime(fp, now_ms));
     let inputs = GlobalConfigInputs {
         home: home.map(Path::to_path_buf),
         xdg: xdg.map(Path::to_path_buf),
         configs,
         fingerprints,
     };
-    if !has_racy {
+    if cacheable {
         let guard = lock_recover(cache_slot);
         if let Some(cached) = guard.as_ref()
             && cached.inputs == inputs
@@ -213,7 +219,7 @@ fn resolve_configured_excludes_file(
             ConfigRead::Failed => matches_key = false,
         }
     }
-    if !has_racy && matches_key {
+    if cacheable && matches_key {
         *lock_recover(cache_slot) = Some(CachedGlobalConfig {
             inputs,
             configured: configured.clone(),
@@ -465,9 +471,11 @@ mod tests {
         assert_eq!(read_once(&mut reads), Some(ignore_a.display().to_string()));
         assert_eq!(reads, 1);
 
-        // Second call with unchanged metadata hits cache without re-reading `.gitconfig`.
+        // Second call with unchanged metadata hits cache without re-reading `.gitconfig`, where
+        // metadata can prove that.
+        let per_call = usize::from(!FINGERPRINT_SHOWS_EVERY_CHANGE);
         assert_eq!(read_once(&mut reads), Some(ignore_a.display().to_string()));
-        assert_eq!(reads, 1);
+        assert_eq!(reads, 1 + per_call);
 
         // Editing `.gitconfig` invalidates the cache and reflects the new excludesFile.
         std::fs::write(&gitconfig, format_gitconfig(&ignore_b))?;
@@ -477,11 +485,11 @@ mod tests {
             .open(&gitconfig)?
             .set_modified(t2)?;
         assert_eq!(read_once(&mut reads), Some(ignore_b.display().to_string()));
-        assert_eq!(reads, 2);
+        assert_eq!(reads, 2 + per_call);
 
         // Repeated call after edit hits the refreshed cache.
         assert_eq!(read_once(&mut reads), Some(ignore_b.display().to_string()));
-        assert_eq!(reads, 2);
+        assert_eq!(reads, 2 + 2 * per_call);
 
         // Racy mtime (same millisecond as `now_ms`) bypasses the cache so rapid edits are visible.
         let racy_now = 1_700_000_005_000_u128;
