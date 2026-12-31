@@ -1,4 +1,5 @@
 //! One more reminder after each compaction, for a conversation that used its first reminders.
+//! Only a trial build gives it, until the trial shows that it helps (`trial`).
 //!
 //! A compaction drops the earlier reminders from the context. `agy` appends a `CHECKPOINT` step to
 //! the transcript for each one, which this module looks for after the position of the last

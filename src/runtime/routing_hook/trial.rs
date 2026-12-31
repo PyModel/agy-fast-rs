@@ -1,8 +1,8 @@
 //! A randomized trial of the reminders after a compaction, for local builds only.
 //!
-//! Build with `AGY_FAST_REMINDER_TRIAL=1`. Such a build withholds a random half of these reminders
-//! and appends every decision to `reminder-trial.jsonl` in the cache directory, which
-//! `scripts/reminder_trial.py` compares. Release builds never withhold and never write the file.
+//! Build with `AGY_FAST_REMINDER_TRIAL=1`. Such a build gives these reminders, withholds a random
+//! half of them and appends every decision to `reminder-trial.jsonl` in the cache directory, which
+//! `scripts/reminder_trial.py` compares. Release builds never give them and never write the file.
 
 use std::io::Write;
 use std::path::Path;
