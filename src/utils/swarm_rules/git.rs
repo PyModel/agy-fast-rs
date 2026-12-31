@@ -11,7 +11,7 @@ use crate::utils::fs_utils::{
 };
 use crate::utils::session_workspace::canonicalize_dir_sync;
 
-use super::claims::is_file_of_user;
+use super::claims::{is_file_of_user, is_in_index};
 use super::{
     ExcludeEntryResult, GIT_CHECK_TIMEOUT_MS, GITDIR_RE, SWARM_RULES_EXCLUDE_END,
     SWARM_RULES_EXCLUDE_START, SWARM_RULES_GIT_META_MAX_BYTES, SWARM_RULES_TARGET_MAX_BYTES,
@@ -387,14 +387,12 @@ pub(super) fn ensure_git_info_exclude_entry_sync(
 
 /// Removes one entry of the managed block, and the block with its last entry.
 pub(crate) fn strip_exclude_entry(raw: &str, item: &str) -> (bool, String) {
-    let Some(si) = raw.find(SWARM_RULES_EXCLUDE_START) else {
+    let span = find_marked_span(raw, SWARM_RULES_EXCLUDE_START, SWARM_RULES_EXCLUDE_END);
+    let Some((si, end)) = span else {
         return (false, raw.to_string());
     };
     let body_start = si + SWARM_RULES_EXCLUDE_START.len();
-    let Some(rel_ei) = raw[body_start..].find(SWARM_RULES_EXCLUDE_END) else {
-        return (false, raw.to_string());
-    };
-    let ei = body_start + rel_ei;
+    let ei = end - SWARM_RULES_EXCLUDE_END.len();
     let kept: Vec<&str> = raw[body_start..ei]
         .lines()
         .filter(|l| {
@@ -519,8 +517,8 @@ pub(crate) fn has_live_worktree_using_exclude_entry(exclude_path: &Path, entry: 
 /// record, of this Gemini home or of another one, then still uses the exclusion.
 pub(crate) fn has_worktree_with_rules_block(exclude_path: &Path, entry: &str, file: &Path) -> bool {
     let main = main_worktree_with(file).or_else(|| file.parent().map(Path::to_path_buf));
-    has_worktree_file(exclude_path, entry, main, |_, file| {
-        path_present_or_unreadable(file) && !is_file_of_user(file)
+    has_worktree_file(exclude_path, entry, main, |root, file| {
+        path_present_or_unreadable(file) && !is_file_of_user(file) && !is_in_index(root, file)
     })
 }
 
@@ -543,7 +541,7 @@ pub(super) fn has_other_worktree_using_exclude_entry(
     let main = main_worktree_with(own_file);
     has_worktree_file(&target.exclude_path, &target.entry, main, |root, file| {
         path_compare_key(&file.to_string_lossy()) != own
-            && (path_present_or_unreadable(file)
+            && ((path_present_or_unreadable(file) && !is_in_index(root, file))
                 || (!path_present_or_unreadable(&root.join(".git"))
                     && (path_present_or_unreadable(root) || !is_deleted_dir(root))))
     })

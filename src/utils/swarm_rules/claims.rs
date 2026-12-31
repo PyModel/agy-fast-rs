@@ -2,20 +2,44 @@
 //! the file at that path is not from agy-fast anymore.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
 
 use super::git::{
     exclude_target, find_managed_exclude_entry, has_other_worktree_using_exclude_entry,
     lock_git_exclude, managed_exclude_entry, remove_git_info_exclude_entry_sync,
+    resolve_git_repo_info_sync,
 };
 use super::state::{StateTurn, SwarmRulesLock, changed_exclusion};
 use super::{
     ExcludeEntryResult, SWARM_RULES_END_MARKER, SWARM_RULES_START_MARKER, SwarmRulesStateFile,
-    find_marked_span, path_compare_key,
+    find_marked_span, path_compare_key, strip_rules_blocks,
 };
-use crate::utils::fs_utils::read_regular_file_nofollow_bounded;
+use crate::phase2::installer::agy_cli::spawn_and_capture;
+use crate::utils::exec_utils::with_non_interactive_git_env;
+use crate::utils::fs_utils::{
+    HARDENED_GIT_CONFIG_ARGS, read_regular_file_nofollow_bounded, relative_path, to_posix_path,
+};
+use crate::utils::session_workspace::canonicalize_dir_sync;
 
 pub(super) fn has_rules_block(text: &str) -> bool {
     find_marked_span(text, SWARM_RULES_START_MARKER, SWARM_RULES_END_MARKER).is_some()
+}
+
+/// Whether `text` has a block and nothing of a user.
+pub(super) fn is_only_rules_block(text: &str) -> bool {
+    let stripped = strip_rules_blocks(text);
+    stripped.removed && stripped.is_empty
+}
+
+/// The managed exclusion that covers `file` now. A record does not always name it, because another
+/// worktree or another home can add the line after the last session of the record.
+pub(crate) fn managed_exclusion_of(file: &Path) -> Option<ExcludeEntryResult> {
+    let dir = canonicalize_dir_sync(file.parent()?);
+    let info = resolve_git_repo_info_sync(&dir)?;
+    let rel = relative_path(&info.repo_root, &dir.join(file.file_name()?));
+    let target = exclude_target(&info.git_common_dir, &to_posix_path(&rel));
+    managed_exclude_entry(&target).then_some(target)
 }
 
 /// Whether the managed exclusion hides a file at `path` that the user made, and no other worktree
@@ -106,6 +130,40 @@ pub(super) fn is_file_of_user(path: &Path) -> bool {
             .and_then(|start| find(&raw[start..], SWARM_RULES_END_MARKER))
             .is_none()
     })
+}
+
+/// Whether Git tracks `file` in the worktree at `root`. An exclusion does nothing for such a file.
+/// An unclear answer is `false`, because the exclusion then stays.
+pub(super) fn is_in_index(root: &Path, file: &Path) -> bool {
+    let Ok(rel) = file.strip_prefix(root) else {
+        return false;
+    };
+    let mut git = Command::new("git");
+    git.args(HARDENED_GIT_CONFIG_ARGS)
+        .args(["--literal-pathspecs", "-C"])
+        .arg(root)
+        .args(["ls-files", "--error-unmatch", "--"])
+        .arg(rel)
+        .env_clear()
+        .envs(with_non_interactive_git_env(None));
+    // A hook of another repository sets these, and Git would read the index of that one.
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_PREFIX",
+    ] {
+        git.env_remove(key);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        git.creation_flags(CREATE_NO_WINDOW);
+    }
+    spawn_and_capture(&mut git, None, Duration::from_secs(2), "git")
+        .is_ok_and(|out| out.status.success())
 }
 
 /// Whether `path` is a link to a file that has the managed block, or that cannot be read. The user

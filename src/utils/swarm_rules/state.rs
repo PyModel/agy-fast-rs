@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use jiff::Timestamp;
 
 use super::claims::{
-    forget_exclusion, forget_lost_exclusion, has_rules_block, hides_user_file, release_created_file,
+    forget_exclusion, forget_lost_exclusion, has_rules_block, hides_user_file, is_only_rules_block,
+    release_created_file,
 };
 use super::git::{
     ensure_git_info_exclude_entry_sync, exclude_target, lock_git_exclude, managed_exclude_entry,
@@ -15,10 +16,9 @@ use super::git::{
     write_file_atomically_sync, write_rules_if_unchanged,
 };
 use super::{
-    ExcludeEntryResult, ReadExistingGeminiOutcome, SWARM_RULES_END_MARKER, SWARM_RULES_MAX_TRACKED,
-    SWARM_RULES_START_MARKER, SWARM_RULES_STATE_FILENAME, SWARM_RULES_STATE_MAX_BYTES,
-    SwarmRulesStateFile, SwarmRulesTrackedEntry, UpsertMarkedResult, path_compare_key,
-    read_existing_gemini_sync, strip_marked_block,
+    ExcludeEntryResult, ReadExistingGeminiOutcome, SWARM_RULES_MAX_TRACKED,
+    SWARM_RULES_STATE_FILENAME, SWARM_RULES_STATE_MAX_BYTES, SwarmRulesStateFile,
+    SwarmRulesTrackedEntry, UpsertMarkedResult, path_compare_key, read_existing_gemini_sync,
 };
 use crate::phase2::updater::{UpdateLockGuard, acquire_lock, lock_dir};
 use crate::utils::fs_utils::read_regular_file_nofollow_bounded;
@@ -219,6 +219,7 @@ fn register(
     mut entry: SwarmRulesTrackedEntry,
     target: Option<&ExcludeEntryResult>,
     changed: bool,
+    has_user_text: bool,
 ) -> SwarmRulesStateFile {
     let key = path_compare_key(&entry.file_path);
     let mut retained = Vec::with_capacity(state.entries.len());
@@ -244,8 +245,8 @@ fn register(
     }
     if let Some(prev) = previous {
         entry.created_file |= prev.created_file;
-        // A file that agy-fast creates now is not the one that the record is about.
-        entry.user_file |= prev.user_file && !entry.created_file;
+        // Another home can have created this file after the user deleted the one of the record.
+        entry.user_file |= prev.user_file && has_user_text;
         if entry.exclude_path.is_none() {
             entry.exclude_path.clone_from(&prev.exclude_path);
             entry.exclude_entry.clone_from(&prev.exclude_entry);
@@ -274,8 +275,7 @@ fn has_managed_publication(path: &Path) -> bool {
     let ReadExistingGeminiOutcome::Loaded(text) = read_existing_gemini_sync(path) else {
         return false;
     };
-    let stripped = strip_marked_block(&text, SWARM_RULES_START_MARKER, SWARM_RULES_END_MARKER);
-    stripped.removed && stripped.is_empty
+    is_only_rules_block(&text)
 }
 
 pub(super) enum CommitOutcome {
@@ -320,7 +320,14 @@ pub(super) fn commit_swarm_rules_sync(
         exclude_entry: exclude.map(|e| e.entry.clone()),
         updated_at: format!("{:.3}", Timestamp::now()),
     };
-    let mut next = register(&state, entry, target.as_ref(), upserted.changed);
+    let has_user_text = previous.is_some_and(|text| !is_only_rules_block(text));
+    let mut next = register(
+        &state,
+        entry,
+        target.as_ref(),
+        upserted.changed,
+        has_user_text,
+    );
     // Never evict the last cleanup record for a live workspace or a deferred exclusion.
     if next.entries.len() > SWARM_RULES_MAX_TRACKED {
         return Err(());

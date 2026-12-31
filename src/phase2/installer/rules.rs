@@ -29,8 +29,9 @@ use crate::utils::swarm_rules::{
     GitExcludeLockError, SWARM_RULES_END_MARKER, SWARM_RULES_EXCLUDE_END,
     SWARM_RULES_EXCLUDE_START, SWARM_RULES_START_MARKER, SWARM_RULES_STATE_FILENAME,
     SwarmRulesLock, SwarmRulesLockError, has_live_worktree_using_exclude_entry,
-    has_worktree_with_rules_block, is_safe_git_exclude_path, strip_exclude_entry,
-    strip_marked_block, try_acquire_swarm_rules_lock, try_lock_git_exclude,
+    has_worktree_with_rules_block, is_safe_git_exclude_path, managed_exclusion_of,
+    strip_exclude_entry, strip_marked_block, strip_rules_blocks, try_acquire_swarm_rules_lock,
+    try_lock_git_exclude,
 };
 
 type GeminiHomeEnv = HashMap<String, String>;
@@ -404,12 +405,14 @@ fn cleanup_tracked_home(home: &ResolvedCacheDir) -> std::io::Result<SwarmCleanup
         .get_mut("entries")
         .and_then(Value::as_array_mut)
         .ok_or_else(|| not_state(&"no entries list"))?;
-    // Clean the tracked workspaces first. One may be the last user of a detached exclusion.
+    // Clean the files first. One may be the last user of the exclusion of a record without a file.
     entries.sort_by_key(|entry| {
-        entry
-            .get("filePath")
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
+        let file = entry.get("filePath").and_then(Value::as_str);
+        match file.filter(|path| !path.is_empty()) {
+            Some(path) if lstat_safe(Path::new(path)).is_some() => 0,
+            Some(_) => 1,
+            None => 2,
+        }
     });
     let mut rem = Vec::new();
     for entry in entries.drain(..) {
@@ -478,7 +481,20 @@ fn clean_tracked_entry(entry: &Value, s: &mut SwarmCleanupSummary) -> Result<Vec
             path.display()
         )
     };
-    let exclude = text("excludePath").map(Path::new);
+    // A detached exclusion belongs to a previous workspace at this path, and has no file.
+    let file = text("filePath").filter(|fp| !fp.is_empty()).map(Path::new);
+    // The last cleanup of a file with the block removes the line, whichever record it is in.
+    let unrecorded = file
+        .filter(|_| text("excludePath").is_none())
+        .filter(|fp| lstat_safe(fp).is_some_and(|st| st.is_file()))
+        .and_then(managed_exclusion_of);
+    let (exclude, item) = unrecorded.as_ref().map_or_else(
+        || {
+            let item = text("excludeEntry").map_or("", str::trim);
+            (text("excludePath").map(Path::new), item)
+        },
+        |line| (Some(line.exclude_path.as_path()), line.entry.as_str()),
+    );
     let repo_guard = match exclude {
         Some(path) if !fs::symlink_metadata(path).is_err_and(|e| is_gone(&e)) => {
             Some(try_lock_git_exclude(path).map_err(|miss| match miss {
@@ -492,8 +508,6 @@ fn clean_tracked_entry(entry: &Value, s: &mut SwarmCleanupSummary) -> Result<Vec
         }
         _ => None,
     };
-    // A detached exclusion belongs to a previous workspace at this path, and has no file.
-    let file = text("filePath").filter(|fp| !fp.is_empty()).map(Path::new);
     // A Git folder that became a file or a link took its exclusions elsewhere. The record
     // does not say where, so no later run can reach them.
     let mut left_in_place: Vec<String> = exclude
@@ -508,7 +522,7 @@ fn clean_tracked_entry(entry: &Value, s: &mut SwarmCleanupSummary) -> Result<Vec
             format!(
                 "{}: the Git folder moved, so agy-fast could not reach this file and no longer tracks it. If the '{}' line is still in the exclusions of that repository, delete it by hand.",
                 path.display(),
-                text("excludeEntry").map_or("", str::trim)
+                item
             )
         })
         .into_iter()
@@ -521,8 +535,7 @@ fn clean_tracked_entry(entry: &Value, s: &mut SwarmCleanupSummary) -> Result<Vec
                 occupied = true;
                 let raw = read_file_nofollow_bounded_string(fp, MAX_CONFIG_FILE_BYTES, false)
                     .map_err(|e| failed(fp, "could not be read", &e))?;
-                let res =
-                    strip_marked_block(&raw, SWARM_RULES_START_MARKER, SWARM_RULES_END_MARKER);
+                let res = strip_rules_blocks(&raw);
                 if res.removed {
                     let created = entry.get("createdFile").and_then(Value::as_bool);
                     if created == Some(true) && res.is_empty {
@@ -548,11 +561,7 @@ fn clean_tracked_entry(entry: &Value, s: &mut SwarmCleanupSummary) -> Result<Vec
                 // Another worktree can still need the exclusion, and this path would count as
                 // one. Leave the line and say where it is.
                 let line = exclude.map_or_else(String::new, |ep| {
-                    format!(
-                        " The '{}' line in {} also stays.",
-                        text("excludeEntry").map_or("", str::trim),
-                        ep.display()
-                    )
+                    format!(" The '{item}' line in {} also stays.", ep.display())
                 });
                 left_in_place.push(format!(
                     "{}: now a {kind}, so agy-fast left it alone and no longer tracks it. If the Swarm block is still in it, delete the lines from '{SWARM_RULES_START_MARKER}' to '{SWARM_RULES_END_MARKER}' by hand.{line}",
@@ -569,7 +578,6 @@ fn clean_tracked_entry(entry: &Value, s: &mut SwarmCleanupSummary) -> Result<Vec
         }
         let ex = read_file_nofollow_bounded_string(ep, MAX_CONFIG_FILE_BYTES, false)
             .map_err(|e| failed(ep, "could not be read", &e))?;
-        let item = text("excludeEntry").map_or("", str::trim);
         let (changed, next) = if item.is_empty() {
             let r = strip_marked_block(&ex, SWARM_RULES_EXCLUDE_START, SWARM_RULES_EXCLUDE_END);
             (r.removed, r.content)
@@ -577,7 +585,7 @@ fn clean_tracked_entry(entry: &Value, s: &mut SwarmCleanupSummary) -> Result<Vec
             strip_exclude_entry(&ex, item)
         };
         if changed {
-            // The record of that file, here or in another home, removes the line with it.
+            // The cleanup of that file, here or in another home, removes the line with it.
             if occupied
                 && let Some(fp) = file
                 && !item.is_empty()

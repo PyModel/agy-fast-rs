@@ -2,6 +2,7 @@
 
 use super::registration::SyncFixture;
 use super::*;
+use agy_fast::utils::swarm_rules::SWARM_RULES_END_MARKER;
 
 /// Starts a session that creates the rules file and its exclusion.
 async fn with_created_file() -> Result<SyncFixture, Box<dyn std::error::Error>> {
@@ -296,5 +297,137 @@ async fn swarm_rules_release_a_missing_file_in_a_read_only_workspace() -> TestRe
     set_mode(0o755)?;
     assert_eq!(second.status, SwarmRulesSyncStatus::SkippedReadOnly);
     assert!(!entry(&f)?.created_file);
+    Ok(())
+}
+
+/// The record of the user's file does not name the line that the other worktree added later.
+#[tokio::test]
+async fn swarm_rules_cleanup_removes_a_line_that_another_worktree_added() -> TestResult {
+    for is_other_file_gone in [false, true] {
+        let f = with_created_file().await?;
+        let other = f.home.join("other");
+        add_worktree(&f, &other)?;
+        fs::remove_file(other.join("GEMINI.md"))?;
+        fs::write(f.gemini(), "my notes\n")?;
+        sync_workspace_swarm_rules(&f.options).await;
+        assert!(!excludes(&f)?.contains("/GEMINI.md"));
+        assert_eq!(f.sync_in(&other).await?, SwarmRulesSyncStatus::Created);
+        assert!(excludes(&f)?.contains("/GEMINI.md"));
+        if is_other_file_gone {
+            fs::remove_file(other.join("GEMINI.md"))?;
+        }
+
+        let out = f.disable()?;
+        assert!(out.status.success(), "gone: {is_other_file_gone}: {out:?}");
+        assert!(!excludes(&f)?.contains("/GEMINI.md"), "hidden");
+        assert_eq!(fs::read_to_string(f.gemini())?, "my notes\n");
+        assert!(!other.join("GEMINI.md").exists());
+        assert!(!f.state().exists());
+    }
+    Ok(())
+}
+
+/// An exclusion does nothing for a file that Git tracks.
+#[tokio::test]
+async fn swarm_rules_need_no_exclusion_for_a_committed_file_in_another_worktree() -> TestResult {
+    for is_cleanup in [false, true] {
+        let f = with_created_file().await?;
+        let other = f.home.join("other");
+        add_worktree(&f, &other)?;
+        let mut add = git_cmd(&other, &f.home);
+        assert!(add.args(["add", "-f", "GEMINI.md"]).status()?.success());
+        fs::write(f.gemini(), "my notes\n")?;
+        if is_cleanup {
+            let out = f.disable()?;
+            assert!(out.status.success(), "{out:?}");
+        } else {
+            sync_workspace_swarm_rules(&f.options).await;
+            assert_eq!(entry(&f)?.exclude_entry, None);
+        }
+        assert!(!excludes(&f)?.contains("/GEMINI.md"), "{is_cleanup}");
+        assert!(other.join("GEMINI.md").exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn swarm_rules_cleanup_removes_every_block_of_a_file() -> TestResult {
+    let f = with_created_file().await?;
+    let block = fs::read_to_string(f.gemini())?;
+    fs::write(f.gemini(), format!("{block}\nmy notes\n\n{block}"))?;
+    let out = f.disable()?;
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(fs::read_to_string(f.gemini())?, "my notes\n");
+    assert!(!excludes(&f)?.contains("/GEMINI.md"));
+    Ok(())
+}
+
+/// The first home still has the record of the file that the user deleted.
+#[tokio::test]
+async fn swarm_rules_keep_hiding_a_file_that_another_home_created() -> TestResult {
+    let f = with_created_file().await?;
+    fs::write(f.gemini(), "my notes\n")?;
+    sync_workspace_swarm_rules(&f.options).await;
+    assert!(entry(&f)?.user_file);
+    fs::remove_file(f.gemini())?;
+
+    let home = f.home.join("second");
+    let cache = home.join(".gemini/cache/agy-fast");
+    fs::create_dir_all(&cache)?;
+    fs::write(cache.join("config.json"), r#"{"swarmRules":true}"#)?;
+    let mut second = f.options.clone();
+    let home = home.to_string_lossy().into_owned();
+    second.env = Some(HashMap::from([
+        ("HOME".to_owned(), home.clone()),
+        ("USERPROFILE".to_owned(), home),
+    ]));
+    let created = sync_workspace_swarm_rules(&second).await;
+    assert_eq!(created.status, SwarmRulesSyncStatus::Created);
+
+    sync_workspace_swarm_rules(&f.options).await;
+    assert!(excludes(&f)?.contains("/GEMINI.md"), "exposed");
+    assert!(!entry(&f)?.user_file);
+    Ok(())
+}
+
+/// A start or end marker alone, such as after an edit by hand, is not the edge of a block.
+#[tokio::test]
+async fn swarm_rules_keep_the_text_next_to_a_stray_marker() -> TestResult {
+    let (start, end) = (SWARM_RULES_START_MARKER, SWARM_RULES_END_MARKER);
+    for text in [
+        format!("{start}\nmy notes\n"),
+        format!("{start}\nmy notes\n\n{start}\nold\n{end}\n\nmore\n{end}\n"),
+        format!("{end}\nmy notes\n{start}\n"),
+    ] {
+        let f = SyncFixture::new()?;
+        fs::write(f.gemini(), &text)?;
+        for _ in 0..3 {
+            sync_workspace_swarm_rules(&f.options).await;
+            let now = fs::read_to_string(f.gemini())?;
+            assert!(now.contains("my notes"), "{text:?} became {now:?}");
+            assert_eq!(now.contains("more"), text.contains("more"), "{now:?}");
+        }
+        let out = f.disable()?;
+        assert!(out.status.success(), "{out:?}");
+        let left = fs::read_to_string(f.gemini())?;
+        assert!(left.contains("my notes"), "{text:?} became {left:?}");
+        assert_eq!(left.contains("more"), text.contains("more"), "{left:?}");
+        assert!(!left.contains("agy-fast-mcp"), "{left:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn swarm_rules_keep_the_exclusions_below_a_stray_marker() -> TestResult {
+    let f = with_created_file().await?;
+    let stray = format!("{SWARM_RULES_EXCLUDE_START}\n\n/mine\n\n");
+    let exclude = f.options.workspace_dir.join(".git/info/exclude");
+    fs::write(&exclude, stray.clone() + &excludes(&f)?)?;
+    let out = f.disable()?;
+    assert!(out.status.success(), "{out:?}");
+    let left = excludes(&f)?;
+    assert!(left.starts_with(stray.trim_end()), "{left:?}");
+    assert!(!left.contains("/GEMINI.md"), "{left:?}");
+    assert!(!left.contains(SWARM_RULES_EXCLUDE_END), "{left:?}");
     Ok(())
 }

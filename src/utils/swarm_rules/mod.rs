@@ -11,6 +11,7 @@ use serde_json::Value;
 mod claims;
 mod git;
 mod state;
+pub(crate) use claims::managed_exclusion_of;
 use claims::{forget_created_file, has_rules_block, release_replaced_file};
 pub use git::ensure_git_info_exclude_entry;
 pub(crate) use git::{
@@ -431,11 +432,13 @@ fn detect_eol(text: Option<&str>) -> &'static str {
     }
 }
 
+/// The first block. It begins at the last start marker before its end marker: one without an end
+/// marker, such as after an edit by hand, has text of the user below it.
 fn find_marked_span(text: &str, start_marker: &str, end_marker: &str) -> Option<(usize, usize)> {
-    let start = text.find(start_marker)?;
-    let search_from = start + start_marker.len();
-    let rel_end = text.get(search_from..)?.find(end_marker)?;
-    Some((start, search_from + rel_end + end_marker.len()))
+    let search_from = text.find(start_marker)? + start_marker.len();
+    let end = search_from + text.get(search_from..)?.find(end_marker)?;
+    let start = text.get(..end)?.rfind(start_marker)?;
+    Some((start, end + end_marker.len()))
 }
 
 fn normalize_block_eol(block: &str, eol: &str) -> String {
@@ -516,6 +519,35 @@ pub fn strip_marked_block(
             is_empty: existing.trim().is_empty(),
         };
     };
+    strip_span(existing, start, end)
+}
+
+/// Removes every rules block. The blocks are the ones in `existing`: a removal can put two stray
+/// markers next to each other, and the text between them is not a block.
+#[must_use]
+pub(crate) fn strip_rules_blocks(existing: &str) -> StripMarkedResult {
+    let mut spans = Vec::new();
+    let mut from = 0;
+    while let Some((start, end)) = existing
+        .get(from..)
+        .and_then(|rest| find_marked_span(rest, SWARM_RULES_START_MARKER, SWARM_RULES_END_MARKER))
+    {
+        spans.push((from + start, from + end));
+        from += end;
+    }
+    let mut result = StripMarkedResult {
+        content: existing.to_owned(),
+        removed: false,
+        is_empty: existing.trim().is_empty(),
+    };
+    // From the last one, so that the positions of the others stay valid.
+    for (start, end) in spans.into_iter().rev() {
+        result = strip_span(&result.content, start, end);
+    }
+    result
+}
+
+fn strip_span(existing: &str, start: usize, end: usize) -> StripMarkedResult {
     let eol = detect_eol(Some(existing));
     let before = trim_trailing_newlines(existing.get(..start).unwrap_or(""));
     let after = trim_leading_newlines(existing.get(end..).unwrap_or(""));
