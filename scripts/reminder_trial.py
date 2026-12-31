@@ -34,25 +34,31 @@ MIN_PER_ARM = 35
 SHUFFLES = 10_000
 
 
-def decoded(value, starts):
-    """Transcripts can hold a value as JSON inside a string, up to two times."""
+def decode_map(value):
+    """The argument map, which a transcript can hold as JSON inside a string, up to two times."""
     for _ in range(2):
-        if not (isinstance(value, str) and value.lstrip().startswith(starts)):
-            break
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                return None
+    return value if isinstance(value, dict) else None
+
+
+def identifier(value):
+    """A field that a transcript can hold as a JSON string inside a string."""
+    if isinstance(value, str) and value.lstrip().startswith('"'):
         try:
             value = json.loads(value)
         except ValueError:
-            break
-    return value
-
-
-def field(args, keys):
-    values = (decoded(args.get(key), '"') for key in keys)
-    return [value for value in values if value is not None]
+            return None
+    return value if isinstance(value, str) else None
 
 
 def runs_fast_cli(command):
     """Whether the shell runs `agy-fast --cli`, and does not only mention it."""
+    # An unescaped backslash at the end of a line continues it.
+    command = re.sub(r"(?<!\\)((?:\\\\)*)\\\r?\n", r"\1", command)
     # A backslash before a letter is a Windows path. The lexer would drop it.
     command = re.sub(r"\\(?=\w)", "/", command.replace("\n", " ; "))
     lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
@@ -82,21 +88,27 @@ def runs_fast_cli(command):
 
 
 def is_fast(call):
-    """The same identities as `src/utils/mcp_identity.rs`."""
+    """The same identities as `parse_call` and `resolve_tool` in `src/utils/mcp_identity.rs`."""
     name = call.get("name") or ""
-    args = decoded(call.get("args"), ("{", '"'))
-    args = args if isinstance(args, dict) else {}
+    given = [call[key] for key in ("args", "arguments") if call.get(key) is not None]
     if name == "run_command":
-        return any(isinstance(c, str) and runs_fast_cli(c)
-                   for c in field(args, ("CommandLine", "commandLine")))
-    if name in ("call_mcp_tool", "mcp_tool"):
-        servers, tools = field(args, SERVER_KEYS), field(args, TOOL_KEYS)
-        named = [bare_tool(tool) for tool in tools]
-        return (bool(tools) and all(tool in FAST_TOOLS for tool, _ in named)
-                and all(server in FAST_SERVERS for server in servers)
-                and (bool(servers) or any(qualified for _, qualified in named)))
-    tool, qualified = bare_tool(name)
-    return qualified and tool in FAST_TOOLS
+        args = decode_map(given[0]) if given else None
+        commands = [identifier((args or {}).get(key)) for key in ("CommandLine", "commandLine")]
+        return any(runs_fast_cli(command) for command in commands if command)
+    tool, identified = bare_tool(name)
+    is_wrapper = name in ("call_mcp_tool", "mcp_tool")
+    if not (is_wrapper or identified):
+        return False
+    maps = [decode_map(value) for value in given]
+    if None in maps or any(other != maps[0] for other in maps):
+        return False
+    args = maps[0] if maps else {}
+    servers = [identifier(args[key]) for key in SERVER_KEYS if key in args]
+    named = [bare_tool(identifier(args[key])) for key in TOOL_KEYS if key in args]
+    tools = {tool for tool, _ in named} | (set() if is_wrapper else {tool})
+    identified = identified or bool(servers) or any(qualified for _, qualified in named)
+    return (identified and all(server in FAST_SERVERS for server in servers)
+            and len(tools) == 1 and tools <= set(FAST_TOOLS))
 
 
 def bare_tool(name):

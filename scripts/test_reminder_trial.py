@@ -66,6 +66,26 @@ class IdentityTest(unittest.TestCase):
         self.assertFalse(trial.is_fast({**FAST, "args": json.dumps(json.dumps(once))}))
         self.assertFalse(trial.is_fast({**FAST, "args": "{broken"}))
 
+    def test_both_argument_fields(self):
+        fast, other = FAST["args"], {"ServerName": "linear", "ToolName": "batch_search"}
+        qualified = "mcp_agy-fast_fast_batch_search"
+        for name, args, arguments, expected in (
+            ("call_mcp_tool", None, fast, True),
+            ("call_mcp_tool", fast, None, True),
+            ("call_mcp_tool", fast, json.dumps(fast), True),
+            ("call_mcp_tool", fast, other, False),
+            ("call_mcp_tool", fast, "{broken", False),
+            (qualified, {"queries": []}, None, True),
+            (qualified, None, other, False),
+            (qualified, "{broken", None, False),
+            (qualified, {"ToolName": "read_slices"}, None, False),
+            ("call_mcp_tool", {**fast, "tool_name": "read_slices"}, None, False),
+            ("call_mcp_tool", {**fast, "server": None}, None, False),
+            ("run_command", None, {"CommandLine": "agy-fast --cli check"}, True),
+        ):
+            call = {"name": name, "args": args, "arguments": arguments}
+            self.assertEqual(trial.is_fast(call), expected, call)
+
     def test_shell_commands(self):
         for command, expected in {
             "agy-fast-mcp --cli search --text a": True,
@@ -82,6 +102,10 @@ class IdentityTest(unittest.TestCase):
             "echo 'run; agy-fast --cli search'": False,
             "agy-fast-mcp doctor": False,
             "echo 'unclosed": False,
+            "agy-fast \\\n  --cli search --text foo": True,
+            "agy-fast \\\r\n  --cli search --text foo": True,
+            "agy-fast\n--cli search": False,
+            "agy-fast \\\\\n--cli search": False,
         }.items():
             call = {"name": "run_command", "args": {"CommandLine": command}}
             self.assertEqual(trial.is_fast(call), expected, command)
