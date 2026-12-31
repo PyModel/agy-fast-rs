@@ -149,7 +149,11 @@ Use `telemetry prune --days N` to remove rotated segments older than N days. `te
 
 The hook writes attribution to `hook-attributions.jsonl` separately from `events.jsonl`. Each stream rotates independently and retains up to five 2 MiB segments by default (10 MiB per stream).
 
-`droppedEvents` counts MCP calls that a server could not record, for example on a full disk or an unusable telemetry directory. The server keeps the count and writes it with its next event (`dropped`). If no event follows, it writes it into one `telemetry_gap` record when it shuts down. These records are not calls. A one-shot `--cli` or hook run that cannot write is not counted. A loss that only the shutdown record carries is also lost if that record cannot be written within about 200 ms, or if the process is killed first.
+`agy-fast config --telemetry off` also applies to MCP servers that are running. They store no further events, also none that still wait, and remove their connection marker within 30 seconds. A server that started with telemetry off begins to record after its next start. A server with `AGY_FAST_TELEMETRY_DIR` does not read the setting of `~/.gemini`: start it with `AGY_FAST_TELEMETRY=off` instead. `AGY_FAST_TELEMETRY` overrides the saved setting. A value that is not `on`, `off`, `true`, `false`, `yes`, `no`, `1` or `0` is ignored.
+
+When a server cannot write an event, for example because another process holds the lock or the disk is full, it keeps up to 256 events in memory and tries again. The wait between two attempts grows from 250 ms to 30 seconds.
+
+`droppedEvents` counts MCP calls that a server could not record: more than 256 were waiting, the queue of new events was full, or the server shut down before the directory was usable again. The server keeps the count and writes it with its next event (`dropped`). It also prints one warning on stderr for the first loss. If no event follows, it writes it into one `telemetry_gap` record when it shuts down. These records are not calls. A one-shot `--cli` or hook run that cannot write is not counted. A loss that only the shutdown record carries is also lost if that record cannot be written within about 200 ms, or if the process is killed first.
 
 Loss records carry no reliable tool, workspace or time for the lost calls. The time window selects the carrier record. Tool, surface and workspace filters cannot hide a recorded loss in that window. One-shot write failures produce a fixed stderr warning. They leave the command response and exit status intact.
 

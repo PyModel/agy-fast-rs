@@ -1,6 +1,7 @@
 //! Telemetry opt-in/opt-out configuration and process-exit flush helper.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -11,6 +12,25 @@ use crate::utils::fs_utils::read_regular_file_nofollow_bounded;
 use crate::utils::saved_settings::main_home_setting;
 
 const TELEMETRY_CONFIG_MAX_BYTES: u64 = 64 * 1024;
+
+/// Whether the user still allows recording. A server can run for days, so it must not go by the
+/// answer from its start.
+#[derive(Debug, Clone)]
+pub(crate) enum Consent {
+    /// The caller has already decided.
+    Granted,
+    /// Read the settings each time, with the environment of the server.
+    Saved(Option<Arc<HashMap<String, String>>>),
+}
+
+impl Consent {
+    pub(crate) fn is_granted(&self) -> bool {
+        match self {
+            Self::Granted => true,
+            Self::Saved(env) => is_telemetry_enabled(env.as_deref()),
+        }
+    }
+}
 
 /// Parse a telemetry boolean flag value from config or CLI/env strings.
 #[must_use]
@@ -49,10 +69,10 @@ pub fn is_telemetry_enabled(env: Option<&HashMap<String, String>>) -> bool {
             None => std::env::var(key).ok(),
         }
     };
-    if let Some(raw) = get("AGY_FAST_TELEMETRY")
-        && !raw.trim().is_empty()
+    // As in `config`, a value that is not a flag does not override the saved setting.
+    if let Some(enabled) = get("AGY_FAST_TELEMETRY").and_then(|raw| parse_telemetry_flag_str(&raw))
     {
-        return parse_telemetry_flag_str(&raw).unwrap_or(true);
+        return enabled;
     }
     if crate::utils::env_flags::is_test_runner_env(env)
         && get("AGY_FAST_TELEMETRY_DIR").is_none()

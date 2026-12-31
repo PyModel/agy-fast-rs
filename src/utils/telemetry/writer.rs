@@ -1,32 +1,28 @@
 //! Non-blocking bounded background writer for long-lived MCP sessions and direct
 //! single-syscall writer for short-lived CLI/hook invocations.
 
+use super::config::Consent;
 use super::connections::{Lease, Leases, PULSE, PendingLeases};
-use std::path::PathBuf;
+use super::recorder::{Record, Recorder};
+use std::ops::ControlFlow;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, Weak, mpsc};
+use std::sync::{Arc, LazyLock, OnceLock, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::utils::fs_utils::create_strict_dir_0700;
-
 use super::TelemetryEvent;
 use super::storage::{
-    RotationPolicy, TelemetryPaths, append_hook_attribution_strict,
-    append_hook_attribution_to_verified_dir, append_line_strict, append_line_to_verified_dir,
+    RotationPolicy, TelemetryPaths, append_hook_attribution_strict, append_line_strict,
     serialize_event_bounded,
 };
 
 const CHANNEL_CAPACITY: usize = 512;
-const CLOSE_RETRY_INTERVAL: Duration = Duration::from_millis(1);
+const SEND_RETRY_INTERVAL: Duration = Duration::from_millis(1);
 
 enum WriterMsg {
     Connection(Weak<Lease>),
-    Event {
-        event: Box<TelemetryEvent>,
-        paths: TelemetryPaths,
-        policy: RotationPolicy,
-    },
+    Event(Record),
     Flush(mpsc::SyncSender<()>),
     /// Final drain: also writes a gap marker for losses no later event will carry.
     Close(mpsc::SyncSender<()>),
@@ -54,113 +50,95 @@ impl BackgroundWriter {
     }
 }
 
-static BG_WRITER: OnceLock<Option<BackgroundWriter>> = OnceLock::new();
-static DROPPED_EVENTS: AtomicU64 = AtomicU64::new(0);
+static BG_WRITER: OnceLock<BackgroundWriter> = OnceLock::new();
+static LOST_EVENTS: LazyLock<Arc<AtomicU64>> = LazyLock::new(Arc::default);
 
 fn active_policy() -> RotationPolicy {
     RotationPolicy::default()
 }
 
+/// What the writer thread owns. It outlives a panic in one step.
+struct Worker {
+    rx: mpsc::Receiver<WriterMsg>,
+    recorder: Recorder,
+    leases: Leases,
+    pulse: Instant,
+}
+
+impl Worker {
+    /// A panic must not end the thread: every later event of this process would be lost, and the
+    /// connection would look dead.
+    fn run(mut self) {
+        loop {
+            match catch_unwind(AssertUnwindSafe(|| self.step())) {
+                Ok(ControlFlow::Continue(())) => {}
+                Ok(ControlFlow::Break(())) => return,
+                Err(_) => self.recorder.recover_from_panic(),
+            }
+        }
+    }
+
+    fn step(&mut self) -> ControlFlow<()> {
+        // Check the deadlines even on a saturated queue. A busy server must not expire.
+        if Instant::now() >= self.pulse {
+            // Set it first, so a panic in the pulse does not repeat at once.
+            self.pulse = Instant::now() + PULSE;
+            self.leases.pulse();
+        }
+        self.recorder.retry_if_due();
+        let msg = if let Ok(msg) = self.rx.try_recv() {
+            msg
+        } else {
+            self.leases.drain_pending();
+            let retry_at = self.recorder.retry_at();
+            let wake = retry_at.map_or(self.pulse, |at| at.min(self.pulse));
+            let wait = wake.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(wait) {
+                Ok(msg) => msg,
+                Err(mpsc::RecvTimeoutError::Timeout) => return ControlFlow::Continue(()),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return ControlFlow::Break(()),
+            }
+        };
+        match msg {
+            WriterMsg::Connection(weak) => self.leases.track(weak),
+            WriterMsg::Event(record) => self.recorder.record(record),
+            WriterMsg::Flush(ack) => {
+                self.leases.flush();
+                self.recorder.drain();
+                let _ = ack.try_send(());
+            }
+            WriterMsg::Close(ack) => {
+                self.leases.flush();
+                self.recorder.close();
+                let _ = ack.try_send(());
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 fn spawn_background_writer() -> Option<BackgroundWriter> {
-    let (writer, rx, mut leases) = BackgroundWriter::channels();
+    let (writer, rx, leases) = BackgroundWriter::channels();
+    let worker = Worker {
+        rx,
+        recorder: Recorder::new(Arc::clone(&LOST_EVENTS)),
+        leases,
+        pulse: Instant::now() + PULSE,
+    };
     let spawned = thread::Builder::new()
         .name("agy-fast-telem".to_owned())
-        .spawn(move || {
-            let mut cached_dir: Option<(PathBuf, PathBuf)> = None;
-            let mut last_target: Option<(TelemetryPaths, RotationPolicy, String)> = None;
-            let mut pulse = Instant::now() + PULSE;
-            loop {
-                // Check the deadline even on a saturated queue. A busy server must not expire.
-                if Instant::now() >= pulse {
-                    leases.pulse();
-                    pulse = Instant::now() + PULSE;
-                }
-                let msg = if let Ok(msg) = rx.try_recv() {
-                    msg
-                } else {
-                    leases.drain_pending();
-                    match rx.recv_timeout(pulse.saturating_duration_since(Instant::now())) {
-                        Ok(msg) => msg,
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                };
-                match msg {
-                    WriterMsg::Connection(weak) => leases.track(weak),
-                    WriterMsg::Event {
-                        mut event,
-                        paths,
-                        policy,
-                    } => {
-                        if event.is_hook_attribution() {
-                            let _ = record_event(&event, &paths, policy, &mut cached_dir);
-                        } else {
-                            let carried = DROPPED_EVENTS.swap(0, Ordering::Relaxed);
-                            event.dropped = event.dropped.saturating_add(carried);
-                            if !record_event(&event, &paths, policy, &mut cached_dir) {
-                                DROPPED_EVENTS
-                                    .fetch_add(carried.saturating_add(1), Ordering::Relaxed);
-                            }
-                            last_target = Some((paths, policy, event.ws));
-                        }
-                    }
-                    WriterMsg::Flush(ack) => {
-                        leases.flush();
-                        let _ = ack.try_send(());
-                    }
-                    WriterMsg::Close(ack) => {
-                        leases.flush();
-                        let pending = DROPPED_EVENTS.swap(0, Ordering::Relaxed);
-                        if pending > 0
-                            && let Some((paths, policy, ws)) = &last_target
-                        {
-                            let marker = TelemetryEvent::gap_marker(ws.clone(), pending);
-                            if !record_event(&marker, paths, *policy, &mut cached_dir) {
-                                DROPPED_EVENTS.fetch_add(pending, Ordering::Relaxed);
-                            }
-                        }
-                        let _ = ack.try_send(());
-                    }
-                }
-            }
-        });
+        .spawn(move || worker.run());
     spawned.ok().map(|_| writer)
 }
 
-/// Append one event through the cached verified directory. Returns `false` when nothing was
-/// written, so the caller can count the loss.
-fn record_event(
-    event: &TelemetryEvent,
-    paths: &TelemetryPaths,
-    policy: RotationPolicy,
-    cached_dir: &mut Option<(PathBuf, PathBuf)>,
-) -> bool {
-    let Some(line) = serialize_event_bounded(event) else {
-        return false;
-    };
-    let verified = match cached_dir.as_ref() {
-        Some((key, real)) if key == &paths.telemetry_dir => Some(real.clone()),
-        _ => create_strict_dir_0700(&paths.telemetry_dir, &paths.strict_dirs).inspect(|real| {
-            *cached_dir = Some((paths.telemetry_dir.clone(), real.clone()));
-        }),
-    };
-    let Some(real_dir) = verified else {
-        return false;
-    };
-    let written = if event.is_hook_attribution() {
-        append_hook_attribution_to_verified_dir(&real_dir, &line, policy)
-    } else {
-        append_line_to_verified_dir(&real_dir, &line, policy)
-    };
-    if !written {
-        // The directory may have been removed or replaced; verify it again next time.
-        *cached_dir = None;
-    }
-    written
-}
-
+/// Starts the writer at the first use. When the system refuses the thread, the next use tries again.
 fn get_background_writer() -> Option<&'static BackgroundWriter> {
-    BG_WRITER.get_or_init(spawn_background_writer).as_ref()
+    if let Some(writer) = BG_WRITER.get() {
+        return Some(writer);
+    }
+    let writer = spawn_background_writer()?;
+    // When another caller was faster, this drops the sender, and the second thread ends.
+    Some(BG_WRITER.get_or_init(|| writer))
 }
 
 pub(super) fn register_connection(lease: Weak<Lease>) -> bool {
@@ -173,27 +151,41 @@ pub(super) fn refresh_connection(lease: Weak<Lease>) {
     }
 }
 
+/// Queues an event whose caller has already checked that telemetry is on.
+pub fn enqueue_mcp_event(event: TelemetryEvent, paths: TelemetryPaths) {
+    enqueue_event(event, paths, Consent::Granted);
+}
+
 /// Non-blocking enqueue onto the bounded background MCP telemetry thread (`< 1 us` hot path).
 /// Never blocks the caller. A saturated channel counts the event as dropped; the next event this
-/// process records carries the count in [`TelemetryEvent::dropped`].
-pub fn enqueue_mcp_event(event: TelemetryEvent, paths: TelemetryPaths) {
-    let Some(writer) = get_background_writer() else {
-        DROPPED_EVENTS.fetch_add(1, Ordering::Relaxed);
-        return;
-    };
-    let msg = WriterMsg::Event {
+/// process records carries the count in [`TelemetryEvent::dropped`]. The writer asks `consent`
+/// again just before it stores the event.
+pub(super) fn enqueue_event(event: TelemetryEvent, paths: TelemetryPaths, consent: Consent) {
+    let record = Record {
         event: Box::new(event),
         paths,
         policy: active_policy(),
+        consent,
     };
-    if writer.tx.try_send(msg).is_err() {
-        DROPPED_EVENTS.fetch_add(1, Ordering::Relaxed);
+    let unsent = match get_background_writer() {
+        Some(writer) => match writer.tx.try_send(WriterMsg::Event(record)) {
+            Ok(()) => return,
+            Err(mpsc::TrySendError::Full(msg) | mpsc::TrySendError::Disconnected(msg)) => msg,
+        },
+        None => WriterMsg::Event(record),
+    };
+    // An event that the user refused is not a loss.
+    if let WriterMsg::Event(record) = unsent
+        && record.consent.is_granted()
+    {
+        LOST_EVENTS.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// A one-shot process cannot carry a dropped count into a later write.
+/// A one-shot process cannot carry a dropped count into a later write, and a server with a broken
+/// store may never get to.
 /// Keep the diagnostic fixed, separate from stdout, and independent of the failed store.
-fn report_oneshot_loss() {
+pub(super) fn report_loss() {
     use std::io::Write;
     let _ = std::io::stderr().write_all(b"agy-fast: local telemetry write failed\n");
 }
@@ -204,7 +196,7 @@ pub(crate) fn oneshot_paths() -> Option<TelemetryPaths> {
     }
     let paths = super::resolve_telemetry_paths(None);
     if paths.is_none() {
-        report_oneshot_loss();
+        report_loss();
     }
     paths
 }
@@ -219,38 +211,36 @@ pub fn write_oneshot_event(event: &TelemetryEvent, paths: &TelemetryPaths) {
         }
     });
     if !written {
-        report_oneshot_loss();
+        report_loss();
     }
 }
 
 /// Drain all queued background MCP telemetry events, waiting at most `timeout`.
 pub fn flush_background(timeout: Duration) {
-    let Some(Some(writer)) = BG_WRITER.get() else {
-        return;
-    };
-    let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
-    if writer.tx.try_send(WriterMsg::Flush(ack_tx)).is_ok() {
-        let _ = ack_rx.recv_timeout(timeout);
-    }
+    send_and_wait(WriterMsg::Flush, timeout);
 }
 
 /// Drain the queue before the process exits, waiting about `timeout` in all (a retry sleep and
-/// thread scheduling can add a little). Losses that no later
-/// event carried are written as one gap marker. A full queue is retried until the deadline, so the
-/// writer can drain it and still receive the close.
+/// thread scheduling can add a little). Losses that no later event carried are written as one gap
+/// marker.
 pub fn close_background(timeout: Duration) {
-    let Some(Some(writer)) = BG_WRITER.get() else {
+    send_and_wait(WriterMsg::Close, timeout);
+}
+
+/// A full queue is retried until the deadline, so the writer can drain it and still receive this.
+fn send_and_wait(msg: impl FnOnce(mpsc::SyncSender<()>) -> WriterMsg, timeout: Duration) {
+    let Some(writer) = BG_WRITER.get() else {
         return;
     };
     let deadline = Instant::now() + timeout;
     let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
-    let mut msg = WriterMsg::Close(ack_tx);
+    let mut msg = msg(ack_tx);
     loop {
         match writer.tx.try_send(msg) {
             Ok(()) => break,
             Err(mpsc::TrySendError::Full(back)) if Instant::now() < deadline => {
                 msg = back;
-                thread::sleep(CLOSE_RETRY_INTERVAL);
+                thread::sleep(SEND_RETRY_INTERVAL);
             }
             Err(_) => return,
         }
@@ -268,6 +258,49 @@ pub fn dropped_event_count<'a>(events: impl IntoIterator<Item = &'a TelemetryEve
 }
 
 #[test]
+fn the_writer_goes_on_after_a_panic() -> Result<(), Box<dyn std::error::Error>> {
+    use super::recorder::Outcome;
+
+    let (writer, rx, leases) = BackgroundWriter::channels();
+    let (stored_tx, stored) = mpsc::channel();
+    let worker = Worker {
+        rx,
+        recorder: Recorder::with_sink(
+            Arc::default(),
+            Box::new(move |event, _, _| {
+                if event.ws == "panics" {
+                    std::panic::resume_unwind(Box::new("test"));
+                }
+                let _ = stored_tx.send((event.ws.clone(), event.dropped));
+                Outcome::Written
+            }),
+        ),
+        leases,
+        pulse: Instant::now() + PULSE,
+    };
+    let thread = thread::spawn(move || worker.run());
+    for ws in ["first", "panics", "next"] {
+        let mut event = TelemetryEvent::gap_marker(ws.to_owned(), 0);
+        event.tool = "batch_search".to_owned();
+        writer.tx.send(WriterMsg::Event(Record {
+            event: Box::new(event),
+            paths: TelemetryPaths {
+                cache_dir: "store".into(),
+                telemetry_dir: "store".into(),
+                strict_dirs: Vec::new(),
+            },
+            policy: active_policy(),
+            consent: Consent::Granted,
+        }))?;
+    }
+    drop(writer);
+    assert!(thread.join().is_ok());
+    let stored: Vec<_> = stored.iter().collect();
+    assert_eq!(stored, [("first".to_owned(), 0), ("next".to_owned(), 1)]);
+    Ok(())
+}
+
+#[test]
 fn quiet_registration_survives_a_full_event_queue_and_departed_servers()
 -> Result<(), Box<dyn std::error::Error>> {
     use super::connections::ConnectionSummary;
@@ -280,18 +313,21 @@ fn quiet_registration_survives_a_full_event_queue_and_departed_servers()
     };
     let (writer, rx, mut leases) = BackgroundWriter::channels();
     for _ in 0..CHANNEL_CAPACITY {
-        writer.tx.try_send(WriterMsg::Event {
+        writer.tx.try_send(WriterMsg::Event(Record {
             event: Box::new(TelemetryEvent::gap_marker("test".to_owned(), 1)),
             paths: paths.clone(),
             policy: active_policy(),
-        })?;
+            consent: Consent::Granted,
+        }))?;
     }
 
     for _ in 0..CHANNEL_CAPACITY {
-        let departed = Arc::new(Lease::new(&paths));
+        let departed = Arc::new(Lease::new(&paths, Consent::Granted));
         assert!(writer.register(Arc::downgrade(&departed)));
     }
-    let quiet: Vec<_> = (0..SERVERS).map(|_| Arc::new(Lease::new(&paths))).collect();
+    let quiet: Vec<_> = (0..SERVERS)
+        .map(|_| Arc::new(Lease::new(&paths, Consent::Granted)))
+        .collect();
     let start = std::sync::Barrier::new(SERVERS);
     thread::scope(|scope| {
         for server in &quiet {
@@ -302,7 +338,7 @@ fn quiet_registration_survives_a_full_event_queue_and_departed_servers()
         }
     });
     for _ in 0..CHANNEL_CAPACITY {
-        assert!(matches!(rx.try_recv(), Ok(WriterMsg::Event { .. })));
+        assert!(matches!(rx.try_recv(), Ok(WriterMsg::Event(_))));
     }
     assert!(!paths.telemetry_dir.exists());
     leases.pulse();
