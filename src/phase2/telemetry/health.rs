@@ -65,4 +65,46 @@ impl ReadHealth {
             dropped_events,
         }
     }
+
+    /// What to do about unsupported records, with a leading space, when they are the only fault.
+    ///
+    /// `legacy_count` is the number of them that an older version wrote.
+    #[must_use]
+    pub fn schema_advice(&self, read: &ReadEventsResult, legacy_count: usize) -> String {
+        let mut advice = String::new();
+        if read.corrupt_lines > 0 || read.read_errors > 0 || self.dropped_events > 0 {
+            return advice;
+        }
+        if read.unsupported_lines > legacy_count {
+            advice.push_str(" Upgrade agy-fast to read newer schema records.");
+        }
+        if legacy_count > 0 {
+            advice.push_str(" Reload older MCP sessions, then run `agy-fast telemetry prune --legacy` to remove older schema records (newer schema records are preserved).");
+        }
+        advice
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_advice_names_the_action_that_helps() {
+        let advice = |unsupported_lines, corrupt_lines, legacy_count| {
+            let read = ReadEventsResult {
+                corrupt_lines,
+                unsupported_lines,
+                ..ReadEventsResult::default()
+            };
+            let health = ReadHealth::new(&read, &TelemetryFilter::default());
+            let text = health.schema_advice(&read, legacy_count);
+            (text.contains("prune --legacy"), text.contains("Upgrade"))
+        };
+        assert_eq!(advice(3, 0, 3), (true, false), "only older records");
+        assert_eq!(advice(3, 0, 0), (false, true), "only newer records");
+        assert_eq!(advice(3, 0, 1), (true, true), "both");
+        assert_eq!(advice(3, 1, 3), (false, false), "another fault");
+        assert_eq!(advice(0, 0, 0), (false, false), "no fault");
+    }
 }
