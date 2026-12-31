@@ -58,13 +58,14 @@ impl TranscriptAnchor {
         })
     }
 
-    pub(super) fn save(self, dir: &Path, conversation: &str, extension: &str) {
+    /// Whether the position was written.
+    pub(super) fn save(self, dir: &Path, conversation: &str, extension: &str) -> bool {
         let text = format!(
             "{} {:016x} {:016x} {} {}\n",
             self.offset, self.head_hash, self.tail_hash, self.dev, self.ino
         );
         let path = dir.join(format!("{conversation}.{extension}"));
-        let _ = write_regular_file_nofollow(&path, text.as_bytes());
+        write_regular_file_nofollow(&path, text.as_bytes()).is_ok()
     }
 
     /// Whether the open transcript still holds the bytes that this position was taken in.

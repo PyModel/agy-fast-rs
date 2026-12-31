@@ -15,26 +15,83 @@ Run a trial:
 import argparse
 import json
 import random
+import re
+import shlex
 import statistics
 import sys
-from pathlib import Path
+from pathlib import Path, PurePath
 
 ARMS = ("sent", "withheld")
 FAST_TOOLS = ("batch_search", "apply_edits", "read_slices", "quick_outline", "run_checks")
+FAST_SERVERS = ("fast", "agy-fast_fast", "agy-fast")
+FAST_PROGRAMS = ("agy-fast", "agy-fast-mcp", "agy-fast.exe", "agy-fast-mcp.exe")
+SERVER_KEYS = ("ServerName", "serverName", "server_name", "server", "mcpServer", "mcp_server")
+TOOL_KEYS = ("ToolName", "toolName", "tool_name", "name")
 FAILED = ("ERROR", "INVALID")
 # Finds a rise from 10% to 37% with a power of 80% at a two-sided level of 5%.
 MIN_PER_ARM = 35
 SHUFFLES = 10_000
 
 
+def field(args, keys):
+    """The values under `keys`. Transcripts can hold a string as JSON inside a string."""
+    values = []
+    for key in keys:
+        value = args.get(key)
+        if isinstance(value, str) and value.lstrip().startswith('"'):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                pass
+        if value is not None:
+            values.append(value)
+    return values
+
+
+def runs_fast_cli(command):
+    """Whether the shell runs `agy-fast --cli`, and does not only mention it."""
+    lexer = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        words = list(lexer)
+    except ValueError:
+        return False
+    at_command = True
+    for word, following in zip(words, [*words[1:], ""]):
+        if word and set(word) <= set("();<>|&"):
+            at_command = not set(word) & set("<>")
+        elif at_command and not re.match(r"[A-Za-z_]\w*=", word):
+            if PurePath(word).name in FAST_PROGRAMS and following == "--cli":
+                return True
+            at_command = False
+    return False
+
+
 def is_fast(call):
+    """The same identities as `src/utils/mcp_identity.rs`."""
     name = call.get("name") or ""
-    args = json.dumps(call.get("args") or {})
-    if name == "call_mcp_tool":
-        return "agy-fast" in args and any(tool in args for tool in FAST_TOOLS)
+    args = call.get("args")
+    args = args if isinstance(args, dict) else {}
     if name == "run_command":
-        return "agy-fast" in args and "--cli" in args
-    return name.startswith("mcp_agy-fast")
+        return any(isinstance(c, str) and runs_fast_cli(c)
+                   for c in field(args, ("CommandLine", "commandLine")))
+    if name in ("call_mcp_tool", "mcp_tool"):
+        servers, tools = field(args, SERVER_KEYS), field(args, TOOL_KEYS)
+        named = [bare_tool(tool) for tool in tools]
+        return (bool(tools) and all(tool in FAST_TOOLS for tool, _ in named)
+                and all(server in FAST_SERVERS for server in servers)
+                and (bool(servers) or any(qualified for _, qualified in named)))
+    tool, qualified = bare_tool(name)
+    return qualified and tool in FAST_TOOLS
+
+
+def bare_tool(name):
+    """The tool without the plugin prefix, and whether it had one."""
+    for prefix in ("mcp_agy-fast_fast_", "mcp_agy-fast_"):
+        if isinstance(name, str) and name.startswith(prefix):
+            return name[len(prefix):], True
+    return name, False
 
 
 def tokens_of(step):
@@ -45,7 +102,9 @@ def tokens_of(step):
 def outcome(steps, window):
     """What the first `window` tool calls did, or None when the session made fewer.
 
-    Tool results have no call ids, but they follow the calls of their turn in order.
+    Tool results have no call ids, but they follow the calls of their turn in order. The last turn
+    can pass the window: its later calls do not count as use, but the ratios divide the whole cost
+    of a turn by all of its calls.
     """
     calls = model_calls = tokens = fast = failed = 0
     pending = []
@@ -56,8 +115,9 @@ def outcome(steps, window):
                 break
             model_calls += 1
             tokens += tokens_of(step)
-            pending = [is_fast(call) for call in step.get("tool_calls") or []]
-            calls += len(pending)
+            batch = step.get("tool_calls") or []
+            pending = [is_fast(call) for call in batch[:window - calls]]
+            calls += len(batch)
             fast += sum(pending)
         elif kind in ("GENERIC", "ERROR_MESSAGE") and pending:
             failed += pending.pop(0) and step.get("status") in FAILED

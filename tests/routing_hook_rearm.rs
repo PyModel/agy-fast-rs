@@ -169,7 +169,8 @@ fn each_compaction_allows_one_more_reminder() -> TestResult {
         assert_eq!(row["arm"], if shown { "sent" } else { "withheld" });
         assert_eq!(row["searches"], 14);
         assert_eq!(row["conversationId"], CONV);
-        assert!(row["offset"].as_u64() < Some(fs::metadata(&session.transcript)?.len()));
+        let offset = row["offset"].as_u64().ok_or("the decision has an offset")?;
+        assert!(offset < fs::metadata(&session.transcript)?.len());
     } else {
         assert!(log.is_empty(), "a release build writes no trial log");
     }
@@ -194,5 +195,30 @@ fn a_replaced_transcript_allows_no_reminder() -> TestResult {
     fs::remove_file(&session.transcript)?;
     assert!(!session.reminded()?);
     assert!(!session.markers()?.contains(['p', 'w']));
+    Ok(())
+}
+
+#[test]
+fn an_unused_compaction_ends_with_its_transcript() -> TestResult {
+    for delete in [false, true] {
+        let session = Session::new()?;
+        assert_eq!(session.search_times(21)?, [3, 9, 21]);
+        session.compact()?;
+        assert!(!session.search()?);
+        assert!(session.markers()?.ends_with('p'));
+
+        if delete {
+            fs::remove_file(&session.transcript)?;
+            assert!(!session.reminded()?);
+        }
+        fs::write(&session.transcript, "{\"type\":\"USER_INPUT\"}\n")?;
+        assert_eq!(session.search_times(15)?, [0_usize; 0]);
+        let markers = session.markers()?;
+        assert_eq!(markers.matches('q').count(), 1, "{markers}");
+
+        session.compact()?;
+        assert!(session.reminded()? || TRIAL, "a new compaction counts");
+        assert!(session.markers()?.ends_with(['r', 'w']));
+    }
     Ok(())
 }

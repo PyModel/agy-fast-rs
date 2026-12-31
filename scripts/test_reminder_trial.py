@@ -39,12 +39,41 @@ class OutcomeTest(unittest.TestCase):
     def test_a_short_session_has_no_outcome(self):
         self.assertIsNone(trial.outcome([turn(SHELL)], 2))
 
-    def test_other_mcp_servers_are_not_agy_fast(self):
-        linear = {"name": "call_mcp_tool", "args": {"ServerName": "linear"}}
-        cli = {"name": "run_command", "args": {"CommandLine": "agy-fast-mcp --cli search --text a"}}
-        doctor = {"name": "run_command", "args": {"CommandLine": "agy-fast-mcp doctor"}}
-        self.assertEqual([trial.is_fast(c) for c in (linear, cli, doctor, SHELL)],
-                         [False, True, False, False])
+    def test_a_batch_that_passes_the_window_is_cut(self):
+        steps = [turn(*[SHELL] * 19), *[result()] * 19, turn(SHELL, FAST), result(), result("ERROR")]
+        got = trial.outcome(steps, 20)
+        self.assertEqual((got["used"], got["fast"], got["failed"]), (False, 0, 0))
+        self.assertAlmostEqual(got["tokens_per_tool"], 200 / 21)
+        self.assertTrue(trial.outcome(steps, 21)["used"])
+
+
+class IdentityTest(unittest.TestCase):
+    def test_mcp_calls(self):
+        def call(name, **args):
+            return trial.is_fast({"name": name, "args": args})
+        self.assertTrue(call("mcp_tool", mcp_server="fast", tool_name="read_slices"))
+        self.assertTrue(call("call_mcp_tool", ServerName='"agy-fast_fast"', ToolName='"batch_search"'))
+        self.assertTrue(call("call_mcp_tool", ToolName="mcp_agy-fast_fast_batch_search"))
+        self.assertTrue(call("mcp_agy-fast_fast_batch_search"))
+        self.assertFalse(call("mcp_agy-fast_fast_other"))
+        self.assertFalse(call("call_mcp_tool", ServerName="unrelated-agy-fast-demo", ToolName="batch_search"))
+        self.assertFalse(call("call_mcp_tool", ServerName="linear", ToolName="ListIssues"))
+        self.assertFalse(call("call_mcp_tool", ToolName="batch_search"))
+        self.assertFalse(trial.is_fast({"name": "call_mcp_tool", "args": None}))
+
+    def test_shell_commands(self):
+        for command, expected in {
+            "agy-fast-mcp --cli search --text a": True,
+            "cd x && A=1 /usr/local/bin/agy-fast --cli outline a.rs | head": True,
+            "echo a\nagy-fast --cli check 'x'": True,
+            "rg -- 'agy-fast.*--cli' docs": False,
+            "rg agy-fast --cli": False,
+            "echo 'run; agy-fast --cli search'": False,
+            "agy-fast-mcp doctor": False,
+            "echo 'unclosed": False,
+        }.items():
+            call = {"name": "run_command", "args": {"CommandLine": command}}
+            self.assertEqual(trial.is_fast(call), expected, command)
 
 
 class LoadTest(unittest.TestCase):

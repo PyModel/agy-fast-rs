@@ -102,6 +102,7 @@ fn tally(markers: &[u8]) -> Tally {
                 t.reminders += 1;
             }
             rearm::COMPACTED => t.compacted = true,
+            rearm::RESTARTED => t.compacted = false,
             _ => {}
         }
     }
@@ -492,6 +493,22 @@ fn session_lacks_mcp(payload: &Value, markers: &[u8]) -> bool {
             .is_some_and(|p| cli_session_may_lack_mcp(p, Instant::now() + MCP_CHECK_BUDGET))
 }
 
+/// Whether a compaction of this transcript still allows a reminder. `recorded` says that the
+/// markers have one.
+fn compaction_is_unused(dir: &Path, conversation: &str, payload: &Value, recorded: bool) -> bool {
+    match rearm::change_since_baseline(dir, conversation, payload) {
+        rearm::Change::None => recorded,
+        rearm::Change::Compacted => recorded || record_in_dir(dir, conversation, rearm::COMPACTED),
+        rearm::Change::Restarted => {
+            // The marker goes first: with a new baseline, the old compaction would look valid.
+            if !recorded || record_in_dir(dir, conversation, rearm::RESTARTED) {
+                rearm::set_baseline(dir, conversation, payload);
+            }
+            false
+        }
+    }
+}
+
 fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> String {
     // First, so that a user who turned the messages off does not pay for reading the transcript.
     if !reminders_enabled() {
@@ -518,11 +535,10 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
         return notice;
     }
     let mut t = tally(&markers);
-    if t.reminders >= MAX_REMINDERS && !t.compacted {
-        t.compacted = dir.as_deref().is_some_and(|dir| {
-            rearm::compacted_since_baseline(dir, conversation, payload)
-                && record_in_dir(dir, conversation, rearm::COMPACTED)
-        });
+    if t.reminders >= MAX_REMINDERS {
+        t.compacted = dir
+            .as_deref()
+            .is_some_and(|dir| compaction_is_unused(dir, conversation, payload, t.compacted));
     }
     if is_due(t) {
         let Some(dir) = dir.as_deref() else {
@@ -537,11 +553,15 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
         let arm = (trial::ENABLED && t.reminders >= MAX_REMINDERS).then(trial::Arm::draw);
         let withheld = arm == Some(trial::Arm::Withheld);
         let marker = if withheld { trial::WITHHELD } else { REMINDED };
+        // Use the compaction up first. If that fails, the same one could allow another reminder.
+        let offset = rearm::set_baseline(dir, conversation, payload);
+        if t.reminders >= MAX_REMINDERS && offset.is_none() {
+            return EMPTY.into();
+        }
         // Record the reminder before showing it, so a failed write cannot repeat it every call.
         if !record_in_dir(dir, conversation, marker) {
             return EMPTY.into();
         }
-        let offset = rearm::set_baseline(dir, conversation, payload);
         if let Some(arm) = arm {
             trial::log(dir, conversation, payload, arm, t.since, offset, started);
         }
@@ -683,6 +703,8 @@ mod tests {
         assert!(after(&format!("{withheld}p{}", s(24))));
         let many = format!("{}p{}", "r".repeat(200), s(500));
         assert!(!after(&many), "no overflow");
+        assert!(!after(&format!("p{}q", s(12))), "its transcript is gone");
+        assert!(after(&format!("p{}qp", s(12))));
         assert!(
             !is_due(markers("sspp")),
             "the first reminders keep their rule"

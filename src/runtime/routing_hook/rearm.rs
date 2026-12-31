@@ -17,6 +17,8 @@ use crate::utils::fs_utils::open_regular_file_sync;
 
 /// A compaction since the last reminder.
 pub(super) const COMPACTED: u8 = b'p';
+/// The transcript of an unused compaction is gone, so that compaction allows nothing.
+pub(super) const RESTARTED: u8 = b'q';
 /// Searches before a reminder that a compaction allows. It doubles after each such reminder that
 /// no agy-fast call followed.
 pub(super) const REARM_THRESHOLD: usize = 12;
@@ -26,6 +28,16 @@ const EXTENSION: &str = "compact";
 /// 142 measured checkpoints had 51 KB.
 const TAIL_BYTES: u64 = 256 * 1024;
 
+/// What the transcript shows since the baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Change {
+    None,
+    Compacted,
+    /// The transcript is missing, or it is not the file of the baseline. An old checkpoint would
+    /// look like a new one, so the current end has to become the baseline.
+    Restarted,
+}
+
 #[derive(Deserialize)]
 struct StepType<'a> {
     #[serde(rename = "type", default, borrow)]
@@ -33,33 +45,35 @@ struct StepType<'a> {
 }
 
 /// Makes the current end of the transcript the position after which a compaction counts, and
-/// returns it.
+/// returns it. `None` when it could not be saved: then an old checkpoint still counts.
 pub(super) fn set_baseline(dir: &Path, conversation: &str, payload: &Value) -> Option<u64> {
     let (mut file, meta) = open_regular_file_sync(transcript_path(payload)?, true).ok()?;
     let anchor = TranscriptAnchor::at(&mut file, &meta, meta.len())?;
-    anchor.save(dir, conversation, EXTENSION);
-    Some(anchor.offset)
+    anchor
+        .save(dir, conversation, EXTENSION)
+        .then_some(anchor.offset)
 }
 
-/// Whether the transcript has a checkpoint after the baseline. Without a baseline that fits this
-/// file, an old checkpoint looks like a new one, so the current end becomes the baseline.
-pub(super) fn compacted_since_baseline(dir: &Path, conversation: &str, payload: &Value) -> bool {
+pub(super) fn change_since_baseline(dir: &Path, conversation: &str, payload: &Value) -> Change {
     let Some((mut file, meta)) =
         transcript_path(payload).and_then(|path| open_regular_file_sync(path, true).ok())
     else {
-        return false;
+        return Change::Restarted;
     };
     let baseline = TranscriptAnchor::read(dir, conversation, EXTENSION)
         .filter(|anchor| anchor.is_valid_in(&mut file, &meta));
     let Some(baseline) = baseline else {
-        set_baseline(dir, conversation, payload);
-        return false;
+        return Change::Restarted;
     };
     let start = baseline.offset.max(meta.len().saturating_sub(TAIL_BYTES));
     let mut tail = Vec::new();
-    file.seek(SeekFrom::Start(start)).is_ok()
-        && file.take(TAIL_BYTES).read_to_end(&mut tail).is_ok()
-        && has_checkpoint(&tail)
+    let read = file.seek(SeekFrom::Start(start)).is_ok()
+        && file.take(TAIL_BYTES).read_to_end(&mut tail).is_ok();
+    if read && has_checkpoint(&tail) {
+        Change::Compacted
+    } else {
+        Change::None
+    }
 }
 
 fn has_checkpoint(tail: &[u8]) -> bool {
@@ -101,26 +115,31 @@ mod tests {
         let dir = tmp.path();
         let path = dir.join("transcript.jsonl");
         let payload = json!({"transcriptPath": path});
-        let compacted = || compacted_since_baseline(dir, CONV, &payload);
-        assert!(!compacted(), "no transcript");
+        let change = || change_since_baseline(dir, CONV, &payload);
+        let baseline = || set_baseline(dir, CONV, &payload);
+        assert_eq!(change(), Change::Restarted, "no transcript");
+        assert_eq!(baseline(), None);
 
         // A session that reached its limit before this version has no baseline.
         let old = format!("{{\"type\":\"USER_INPUT\"}}\n{CHECKPOINT}");
         std::fs::write(&path, &old)?;
-        assert!(!compacted(), "the old checkpoint must not count");
-        assert!(!compacted());
+        assert_eq!(change(), Change::Restarted);
+        assert_eq!(baseline(), u64::try_from(old.len()).ok());
+        assert_eq!(change(), Change::None, "the old checkpoint must not count");
 
         let grown = format!("{old}{{\"type\":\"GENERIC\"}}\n{CHECKPOINT}");
         std::fs::write(&path, &grown)?;
-        assert!(compacted());
-        assert!(set_baseline(dir, CONV, &payload).is_some());
-        assert!(!compacted(), "each checkpoint counts once");
+        assert_eq!(change(), Change::Compacted);
+        assert!(baseline().is_some());
+        assert_eq!(change(), Change::None, "each checkpoint counts once");
 
         // First shorter, then longer with other bytes: neither is the file of the baseline.
         std::fs::write(&path, CHECKPOINT)?;
-        assert!(!compacted());
+        assert_eq!(change(), Change::Restarted);
+        assert!(baseline().is_some());
         std::fs::write(&path, format!("{{\"type\":\"GENERIC\"}}\n{old}{grown}"))?;
-        assert!(!compacted());
+        assert_eq!(change(), Change::Restarted);
+        assert!(baseline().is_some());
 
         // A checkpoint at the end is found when more was appended than one read holds.
         let far = format!(
@@ -129,7 +148,24 @@ mod tests {
         );
         let now = std::fs::read_to_string(&path)?;
         std::fs::write(&path, format!("{now}{far}{CHECKPOINT}"))?;
-        assert!(compacted());
+        assert_eq!(change(), Change::Compacted);
+
+        // A baseline that was not saved is no success, because the checkpoint still counts.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let saved = dir.join("conv.compact");
+            std::fs::set_permissions(&saved, std::fs::Permissions::from_mode(0o400))?;
+            // Root can write it anyway.
+            if std::fs::OpenOptions::new()
+                .write(true)
+                .open(&saved)
+                .is_err()
+            {
+                assert_eq!(baseline(), None);
+                assert_eq!(change(), Change::Compacted);
+            }
+        }
         Ok(())
     }
 }
