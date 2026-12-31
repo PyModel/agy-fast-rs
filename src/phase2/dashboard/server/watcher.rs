@@ -44,16 +44,10 @@ fn wait_for_next_tick(
         if remaining.is_zero() {
             return true;
         }
-        let (next_guard, result) = cv
+        // The deadline decides, because a timed wait can end a little early on Windows.
+        (guard, _) = cv
             .wait_timeout(guard, remaining)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard = next_guard;
-        if shutdown.load(Ordering::Acquire) {
-            return false;
-        }
-        if result.timed_out() {
-            return true;
-        }
     }
 }
 

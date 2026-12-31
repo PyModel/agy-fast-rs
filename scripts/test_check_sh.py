@@ -145,6 +145,12 @@ class CheckShTests(unittest.TestCase):
                     self.assertEqual(proc.returncode, 0, proc.stderr)
                     self.assertEqual(proc.stdout.strip(), expected)
 
+    def test_msrv_check_ignores_the_compiler_overrides(self) -> None:
+        # Either variable would replace the compiler of the MSRV toolchain.
+        steps = [line for line in CHECK_SH.read_text(encoding="utf-8").splitlines() if 'cargo +"${MSRV_TOOLCHAIN}"' in line]
+        self.assertEqual(len(steps), 1)
+        self.assertIn("env -u RUSTC -u CARGO_BUILD_RUSTC cargo +", steps[0])
+
     def test_parse_rustc_version_handles_stable_and_prerelease(self) -> None:
         cases = [
             ("rustc 1.101.0 (abc123 2026-01-01)", "1.101.0"),

@@ -802,12 +802,14 @@ mod tests {
         }
         // An object inside other JSON is not the payload.
         for text in ["[{\"a\":1}]", "[{\"a\":1}, 2]"] {
-            let (mut writer, reader) = tokio::io::duplex(256);
-            for byte in text.as_bytes() {
-                writer.write_all(&[*byte]).await?;
-            }
-            drop(writer);
-            let read = read_stdin_payload_from(reader, 2_000, MAX_STDIN_BYTES).await;
+            // A pipe of one byte, so that the reader sees the inner object end before the rest.
+            let (mut writer, reader) = tokio::io::duplex(1);
+            let write = async move { writer.write_all(text.as_bytes()).await };
+            let (written, read) = tokio::join!(
+                write,
+                read_stdin_payload_from(reader, 2_000, MAX_STDIN_BYTES)
+            );
+            written?;
             assert_eq!(
                 read,
                 StdinPayloadRead::Ok(serde_json::from_str(text).unwrap_or(Value::Null))
