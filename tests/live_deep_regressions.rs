@@ -735,8 +735,18 @@ fn s2_routing_hook_prunes_stale_entries_past_256() -> TestResult {
         file.set_times(FileTimes::new().set_modified(old_mtime))?;
     }
 
-    // Trigger up to 3 fresh conversations so even a slow CI filesystem finishes within 50 ms budgets.
-    for i in 0..3u32 {
+    let stale = || -> Vec<String> {
+        (0..80u32)
+            .map(|i| format!("z-stale-{i:03}"))
+            .filter(|name| routing_dir.join(name).exists())
+            .collect()
+    };
+    // Each run prunes for a limited time only, so a busy computer needs more of them. A scan that
+    // stops at 256 entries never gets to the stale ones, whatever the number of runs.
+    for i in 0..40u32 {
+        if stale().is_empty() {
+            break;
+        }
         let _ = run_hook(
             &home,
             "routing-hook",
@@ -744,10 +754,7 @@ fn s2_routing_hook_prunes_stale_entries_past_256() -> TestResult {
         )?;
     }
 
-    let remaining_stale: Vec<String> = (0..80u32)
-        .map(|i| format!("z-stale-{i:03}"))
-        .filter(|name| routing_dir.join(name).exists())
-        .collect();
+    let remaining_stale = stale();
     assert!(
         remaining_stale.is_empty(),
         "stale routing state entries past 256 must be pruned, {} remained (first: {:?})",
