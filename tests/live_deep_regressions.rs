@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs::{self, FileTimes};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Seek, Write};
 #[path = "support/sse.rs"]
 mod sse;
 use std::path::Path;
@@ -57,20 +57,16 @@ fn run_hook(
     subcommand: &str,
     stdin: &[u8],
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let mut child = agy_cmd(home)
+    // A file and not a pipe: a busy computer can need seconds to pass 350 KiB through a pipe, and
+    // the hook has a time limit for its stdin.
+    let mut input = tempfile::tempfile()?;
+    input.write_all(stdin)?;
+    input.rewind()?;
+    let out = agy_cmd(home)
         .arg(subcommand)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdin(input)
         .stderr(Stdio::null())
-        .spawn()?;
-    if let Some(mut pipe) = child.stdin.take() {
-        match pipe.write_all(stdin) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {}
-            Err(err) => return Err(err.into()),
-        }
-    }
-    let out = child.wait_with_output()?;
+        .output()?;
     assert!(
         out.status.success(),
         "{subcommand} exited non-zero: {:?}",
@@ -234,18 +230,14 @@ fn s4_session_start_and_routing_hook_handle_350k_turn0_payload_and_log_typed_err
 
     // 4. Over-cap (> 4 MiB) payload logs typed stdin_truncated for both hooks.
     let over_cap = format!("{{\"prompt\":\"{}\"}}", "Z".repeat(4 * 1024 * 1024 + 64));
-    // Each hook also has a time limit for its stdin, and a busy computer can reach that one first.
-    let mut over_cap_codes = Vec::new();
-    for (hook, time_limit) in [("session-start", 1500), ("routing-hook", 1000)] {
-        let started = Instant::now();
-        assert_eq!(run_hook(&err_home, hook, over_cap.as_bytes())?.trim(), "{}");
-        let in_time = started.elapsed() < Duration::from_millis(time_limit);
-        over_cap_codes.push(if in_time {
-            &["stdin_truncated"][..]
-        } else {
-            &["stdin_truncated", "stdin_timeout"][..]
-        });
-    }
+    assert_eq!(
+        run_hook(&err_home, "session-start", over_cap.as_bytes())?.trim(),
+        "{}"
+    );
+    assert_eq!(
+        run_hook(&err_home, "routing-hook", over_cap.as_bytes())?.trim(),
+        "{}"
+    );
 
     let events = read_telemetry_events(&err_home);
     assert_eq!(
@@ -265,11 +257,9 @@ fn s4_session_start_and_routing_hook_handle_350k_turn0_payload_and_log_typed_err
     assert_eq!(events[1]["tool"], "routing_hook");
     assert_eq!(events[1]["error_code"], "invalid_json");
     assert_eq!(events[2]["tool"], "session_start");
+    assert_eq!(events[2]["error_code"], "stdin_truncated");
     assert_eq!(events[3]["tool"], "routing_hook");
-    for (event, expected) in events[2..].iter().zip(over_cap_codes) {
-        let code = event["error_code"].as_str().unwrap_or_default();
-        assert!(expected.contains(&code), "{expected:?}: {event:?}");
-    }
+    assert_eq!(events[3]["error_code"], "stdin_truncated");
     Ok(())
 }
 
@@ -745,8 +735,18 @@ fn s2_routing_hook_prunes_stale_entries_past_256() -> TestResult {
         file.set_times(FileTimes::new().set_modified(old_mtime))?;
     }
 
-    // Trigger up to 3 fresh conversations so even a slow CI filesystem finishes within 50 ms budgets.
-    for i in 0..3u32 {
+    let stale = || -> Vec<String> {
+        (0..80u32)
+            .map(|i| format!("z-stale-{i:03}"))
+            .filter(|name| routing_dir.join(name).exists())
+            .collect()
+    };
+    // Each run prunes for a limited time only, so a busy computer needs more of them. A scan that
+    // stops at 256 entries never gets to the stale ones, whatever the number of runs.
+    for i in 0..40u32 {
+        if stale().is_empty() {
+            break;
+        }
         let _ = run_hook(
             &home,
             "routing-hook",
@@ -754,10 +754,7 @@ fn s2_routing_hook_prunes_stale_entries_past_256() -> TestResult {
         )?;
     }
 
-    let remaining_stale: Vec<String> = (0..80u32)
-        .map(|i| format!("z-stale-{i:03}"))
-        .filter(|name| routing_dir.join(name).exists())
-        .collect();
+    let remaining_stale = stale();
     assert!(
         remaining_stale.is_empty(),
         "stale routing state entries past 256 must be pruned, {} remained (first: {:?})",

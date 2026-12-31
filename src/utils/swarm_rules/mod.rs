@@ -8,12 +8,15 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod claims;
 mod git;
 mod state;
+pub(crate) use claims::managed_exclusion_of;
+use claims::{forget_created_file, has_rules_block, release_replaced_file};
 pub use git::ensure_git_info_exclude_entry;
 pub(crate) use git::{
-    GitExcludeLockError, has_live_worktree_using_exclude_entry, is_safe_git_exclude_path,
-    strip_exclude_entry, try_lock_git_exclude,
+    GitExcludeLockError, has_live_worktree_using_exclude_entry, is_needed_after_cleanup,
+    is_safe_git_exclude_path, strip_exclude_entry, try_lock_git_exclude,
 };
 use git::{TrackedState, is_git_tracked_file, resolve_git_repo_info};
 use state::acquire_swarm_rules_lock;
@@ -53,6 +56,10 @@ pub struct SwarmRulesTrackedEntry {
     pub workspace_dir: String,
     pub file_path: String,
     pub created_file: bool,
+    /// The user made this file, so an exclusion that hides it goes as soon as no other worktree
+    /// needs it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub user_file: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclude_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -425,11 +432,13 @@ fn detect_eol(text: Option<&str>) -> &'static str {
     }
 }
 
+/// The first block. It begins at the last start marker before its end marker: one without an end
+/// marker, such as after an edit by hand, has text of the user below it.
 fn find_marked_span(text: &str, start_marker: &str, end_marker: &str) -> Option<(usize, usize)> {
-    let start = text.find(start_marker)?;
-    let search_from = start + start_marker.len();
-    let rel_end = text.get(search_from..)?.find(end_marker)?;
-    Some((start, search_from + rel_end + end_marker.len()))
+    let search_from = text.find(start_marker)? + start_marker.len();
+    let end = search_from + text.get(search_from..)?.find(end_marker)?;
+    let start = text.get(..end)?.rfind(start_marker)?;
+    Some((start, end + end_marker.len()))
 }
 
 fn normalize_block_eol(block: &str, eol: &str) -> String {
@@ -510,6 +519,47 @@ pub fn strip_marked_block(
             is_empty: existing.trim().is_empty(),
         };
     };
+    strip_span(existing, start, end)
+}
+
+/// Removes every rules block. The blocks are the ones in `existing`: a removal can leave a stray
+/// start marker above a stray end marker, and the text between them is not a block. These markers
+/// go too, because the next look at the file would take them for one.
+#[must_use]
+pub(crate) fn strip_rules_blocks(existing: &str) -> StripMarkedResult {
+    let mut spans = Vec::new();
+    let mut from = 0;
+    while let Some((start, end)) = existing
+        .get(from..)
+        .and_then(|rest| find_marked_span(rest, SWARM_RULES_START_MARKER, SWARM_RULES_END_MARKER))
+    {
+        spans.push((from + start, from + end));
+        from += end;
+    }
+    let mut result = StripMarkedResult {
+        content: existing.to_owned(),
+        removed: false,
+        is_empty: existing.trim().is_empty(),
+    };
+    // From the last one, so that the positions of the others stay valid.
+    for (start, end) in spans.into_iter().rev() {
+        result = strip_span(&result.content, start, end);
+    }
+    let markers = [SWARM_RULES_START_MARKER, SWARM_RULES_END_MARKER];
+    if result.removed && find_marked_span(&result.content, markers[0], markers[1]).is_some() {
+        result.content = result
+            .content
+            .split_inclusive('\n')
+            .filter(|line| !markers.contains(&line.trim()))
+            .collect::<String>()
+            .replace(markers[0], "")
+            .replace(markers[1], "");
+        result.is_empty = result.content.trim().is_empty();
+    }
+    result
+}
+
+fn strip_span(existing: &str, start: usize, end: usize) -> StripMarkedResult {
     let eol = detect_eol(Some(existing));
     let before = trim_trailing_newlines(existing.get(..start).unwrap_or(""));
     let after = trim_leading_newlines(existing.get(end..).unwrap_or(""));
@@ -734,37 +784,19 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
         tokio::task::spawn_blocking(move || read_existing_gemini_sync(&gemini_for_read))
             .await
             .unwrap_or(ReadExistingGeminiOutcome::Error);
-    let existing_text = match read_outcome {
-        ReadExistingGeminiOutcome::Missing => None,
-        ReadExistingGeminiOutcome::Loaded(text) => Some(text),
+    let (existing_text, skipped) = match read_outcome {
+        ReadExistingGeminiOutcome::Missing => (None, None),
+        ReadExistingGeminiOutcome::Loaded(text) => (Some(text), None),
         ReadExistingGeminiOutcome::SkippedSymlink => {
-            return SwarmRulesSyncResult {
-                status: SwarmRulesSyncStatus::SkippedSymlink,
-                file_path: Some(gemini_path),
-                exclude_updated: false,
-            };
+            (None, Some(SwarmRulesSyncStatus::SkippedSymlink))
         }
         ReadExistingGeminiOutcome::SkippedSizeCap => {
-            return SwarmRulesSyncResult {
-                status: SwarmRulesSyncStatus::SkippedSizeCap,
-                file_path: Some(gemini_path),
-                exclude_updated: false,
-            };
+            (None, Some(SwarmRulesSyncStatus::SkippedSizeCap))
         }
         ReadExistingGeminiOutcome::SkippedBinary => {
-            return SwarmRulesSyncResult {
-                status: SwarmRulesSyncStatus::SkippedBinary,
-                file_path: Some(gemini_path),
-                exclude_updated: false,
-            };
+            (None, Some(SwarmRulesSyncStatus::SkippedBinary))
         }
-        ReadExistingGeminiOutcome::Error => {
-            return SwarmRulesSyncResult {
-                status: SwarmRulesSyncStatus::Error,
-                file_path: Some(gemini_path),
-                exclude_updated: false,
-            };
-        }
+        ReadExistingGeminiOutcome::Error => return failure(),
     };
 
     let cli_cmd = resolve_swarm_cli_command(&options.plugin_dir, env);
@@ -776,9 +808,19 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
         SWARM_RULES_END_MARKER,
     );
 
-    if (upserted.content.len() as u64) > ANTIGRAVITY_RULE_CAP_BYTES {
+    let is_too_large = (upserted.content.len() as u64) > ANTIGRAVITY_RULE_CAP_BYTES;
+    if let Some(status) =
+        skipped.or_else(|| is_too_large.then_some(SwarmRulesSyncStatus::SkippedSizeCap))
+    {
+        let target = gemini_path.clone();
+        let exclude_target = exclude_target.filter(|_| is_writable_dir(&canon_ws));
+        // When this fails, the next session finds the same file and tries again.
+        let _ = tokio::task::spawn_blocking(move || {
+            release_replaced_file(guard, &cache_dir, &target, exclude_target.as_ref())
+        })
+        .await;
         return SwarmRulesSyncResult {
-            status: SwarmRulesSyncStatus::SkippedSizeCap,
+            status,
             file_path: Some(gemini_path),
             exclude_updated: false,
         };
@@ -786,6 +828,14 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
 
     // A sandbox reports each refused write as a fault of the run, so do not try one.
     if upserted.changed && !is_writable_dir(&canon_ws) {
+        if !existing_text.as_deref().is_some_and(has_rules_block) {
+            let target = gemini_path.clone();
+            // When this fails, the next session that finds no block tries again.
+            let _ = tokio::task::spawn_blocking(move || {
+                forget_created_file(guard, &cache_dir, &target)
+            })
+            .await;
+        }
         return SwarmRulesSyncResult {
             status: SwarmRulesSyncStatus::SkippedReadOnly,
             file_path: Some(gemini_path),

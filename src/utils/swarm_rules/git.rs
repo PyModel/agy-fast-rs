@@ -11,6 +11,7 @@ use crate::utils::fs_utils::{
 };
 use crate::utils::session_workspace::canonicalize_dir_sync;
 
+use super::claims::{is_file_of_user, is_in_index};
 use super::{
     ExcludeEntryResult, GIT_CHECK_TIMEOUT_MS, GITDIR_RE, SWARM_RULES_EXCLUDE_END,
     SWARM_RULES_EXCLUDE_START, SWARM_RULES_GIT_META_MAX_BYTES, SWARM_RULES_TARGET_MAX_BYTES,
@@ -21,6 +22,8 @@ use super::{
 pub(super) struct GitRepoInfo {
     pub(super) repo_root: PathBuf,
     pub(super) git_common_dir: PathBuf,
+    /// Not a linked worktree.
+    is_main_worktree: bool,
 }
 
 pub(super) fn resolve_git_repo_info_sync(workspace_dir: &Path) -> Option<GitRepoInfo> {
@@ -90,6 +93,7 @@ pub(super) fn resolve_git_repo_info_sync(workspace_dir: &Path) -> Option<GitRepo
                 }
                 // A bad exclude path must not bypass the index check. Validate it at use.
                 return Some(GitRepoInfo {
+                    is_main_worktree: common == gd,
                     repo_root: current,
                     git_common_dir: common,
                 });
@@ -247,26 +251,31 @@ pub(super) fn exclude_target(common_dir: &Path, rel: &str) -> ExcludeEntryResult
 
 /// Recover a missing registration without adding an exclusion for a user's own file.
 pub(super) fn managed_exclude_entry(target: &ExcludeEntryResult) -> bool {
-    if !is_safe_git_exclude_path(&target.exclude_path) {
-        return false;
+    find_managed_exclude_entry(target) == Some(true)
+}
+
+/// Whether the managed lines have the entry. `None` when the exclude file cannot be read.
+pub(super) fn find_managed_exclude_entry(target: &ExcludeEntryResult) -> Option<bool> {
+    let git_dir = target.exclude_path.parent().and_then(Path::parent)?;
+    if is_missing_path(&target.exclude_path.to_string_lossy()) && is_valid_git_head(git_dir) {
+        return Some(false);
     }
-    let Ok(raw) = read_regular_file_nofollow_bounded(
+    if !is_safe_git_exclude_path(&target.exclude_path) {
+        return None;
+    }
+    let raw = read_regular_file_nofollow_bounded(
         &target.exclude_path,
         SWARM_RULES_TARGET_MAX_BYTES,
         false,
-    ) else {
-        return false;
-    };
-    let Ok(text) = std::str::from_utf8(&raw) else {
-        return false;
-    };
-    find_marked_span(text, SWARM_RULES_EXCLUDE_START, SWARM_RULES_EXCLUDE_END).is_some_and(
-        |(start, end)| {
-            text[start..end]
-                .lines()
-                .any(|line| line.trim() == target.entry)
-        },
     )
+    .ok()?;
+    let text = std::str::from_utf8(&raw).ok()?;
+    let span = find_marked_span(text, SWARM_RULES_EXCLUDE_START, SWARM_RULES_EXCLUDE_END);
+    Some(span.is_some_and(|(start, end)| {
+        text[start..end]
+            .lines()
+            .any(|line| line.trim() == target.entry)
+    }))
 }
 
 pub(super) fn ensure_git_info_exclude_entry_sync(
@@ -378,14 +387,12 @@ pub(super) fn ensure_git_info_exclude_entry_sync(
 
 /// Removes one entry of the managed block, and the block with its last entry.
 pub(crate) fn strip_exclude_entry(raw: &str, item: &str) -> (bool, String) {
-    let Some(si) = raw.find(SWARM_RULES_EXCLUDE_START) else {
+    let span = find_marked_span(raw, SWARM_RULES_EXCLUDE_START, SWARM_RULES_EXCLUDE_END);
+    let Some((si, end)) = span else {
         return (false, raw.to_string());
     };
     let body_start = si + SWARM_RULES_EXCLUDE_START.len();
-    let Some(rel_ei) = raw[body_start..].find(SWARM_RULES_EXCLUDE_END) else {
-        return (false, raw.to_string());
-    };
-    let ei = body_start + rel_ei;
+    let ei = end - SWARM_RULES_EXCLUDE_END.len();
     let kept: Vec<&str> = raw[body_start..ei]
         .lines()
         .filter(|l| {
@@ -500,7 +507,66 @@ fn main_worktree_of(git_common_dir: &Path) -> MainWorktree {
     found
 }
 
+/// Whether the exclusion hides `file`, in the worktree at `root`, for agy-fast: the file has the
+/// managed block and Git does not track it. The line may not hide a file of the user.
+fn needs_exclusion(root: &Path, file: &Path) -> bool {
+    path_present_or_unreadable(file) && !is_file_of_user(file) && !is_in_index(root, file)
+}
+
 pub(crate) fn has_live_worktree_using_exclude_entry(exclude_path: &Path, entry: &str) -> bool {
+    has_worktree_file(exclude_path, entry, None, needs_exclusion)
+}
+
+/// The root of the main worktree, if `file` is in it. The Git folder does not always name it, for
+/// example after `git init --separate-git-dir`.
+fn main_worktree_with(file: &Path) -> Option<PathBuf> {
+    resolve_git_repo_info_sync(file.parent()?)
+        .filter(|info| info.is_main_worktree)
+        .map(|info| info.repo_root)
+}
+
+/// Whether another worktree than the one of `own_file` needs the exclusion.
+pub(super) fn has_other_worktree_using_exclude_entry(
+    target: &ExcludeEntryResult,
+    own_file: &Path,
+) -> bool {
+    let main = main_worktree_with(own_file);
+    is_needed_elsewhere(&target.exclude_path, &target.entry, own_file, main)
+}
+
+/// The same after the cleanup of `file`. The record of the other file, of this Gemini home or of
+/// another one, then removes the line. Without a known main worktree, only the linked ones count.
+pub(crate) fn is_needed_after_cleanup(exclude_path: &Path, entry: &str, file: &Path) -> bool {
+    let main = main_worktree_with(file).or_else(|| file.parent().map(Path::to_path_buf));
+    is_needed_elsewhere(exclude_path, entry, file, main)
+}
+
+/// A worktree on a volume that is away counts, because its file comes back with the volume. Its root
+/// is then missing, or an empty mount point without `.git`.
+fn is_needed_elsewhere(
+    exclude_path: &Path,
+    entry: &str,
+    own_file: &Path,
+    main: Option<PathBuf>,
+) -> bool {
+    let own = path_compare_key(&own_file.to_string_lossy());
+    has_worktree_file(exclude_path, entry, main, |root, file| {
+        path_compare_key(&file.to_string_lossy()) != own
+            && (needs_exclusion(root, file)
+                || (!path_present_or_unreadable(&root.join(".git"))
+                    && (path_present_or_unreadable(root) || !is_deleted_dir(root))))
+    })
+}
+
+/// Whether `needs_entry` is true for the root of a worktree and the path of `entry` in it.
+/// Anything unclear counts as a need. `main_if_unknown` is the main worktree for a Git folder that
+/// does not name it.
+fn has_worktree_file(
+    exclude_path: &Path,
+    entry: &str,
+    main_if_unknown: Option<PathBuf>,
+    needs_entry: impl Fn(&Path, &Path) -> bool,
+) -> bool {
     const MAX_WORKTREE_SCAN: usize = 256;
     let Some(info_dir) = exclude_path.parent() else {
         return false;
@@ -523,13 +589,20 @@ pub(crate) fn has_live_worktree_using_exclude_entry(exclude_path: &Path, entry: 
     {
         return true;
     }
-    match main_worktree_of(git_common_dir) {
-        MainWorktree::At(main_root) if path_present_or_unreadable(&main_root.join(rel)) => {
-            return true;
+    let is_used = |root: &Path| needs_entry(root, &root.join(rel));
+    let main_root = match main_worktree_of(git_common_dir) {
+        MainWorktree::At(root) => Some(root),
+        MainWorktree::None => None,
+        MainWorktree::Unknown => {
+            // Without a root, the line may still cover a file in it.
+            let Some(root) = main_if_unknown else {
+                return true;
+            };
+            Some(root)
         }
-        // Nothing says where the main worktree is, so the line may still cover a file in it.
-        MainWorktree::Unknown => return true,
-        MainWorktree::At(_) | MainWorktree::None => {}
+    };
+    if main_root.is_some_and(|root| is_used(&root)) {
+        return true;
     }
     let worktrees_dir = git_common_dir.join("worktrees");
     match std::fs::symlink_metadata(&worktrees_dir) {
@@ -568,7 +641,7 @@ pub(crate) fn has_live_worktree_using_exclude_entry(exclude_path: &Path, entry: 
         let Some(wt_root) = gitdir_path.parent() else {
             return true;
         };
-        if path_present_or_unreadable(&wt_root.join(rel)) {
+        if is_used(wt_root) {
             return true;
         }
     }
@@ -591,15 +664,18 @@ fn workspace_on_disk(entry: &SwarmRulesTrackedEntry) -> Workspace {
     if !(is_missing_path(&entry.workspace_dir) && is_missing_path(&entry.file_path)) {
         return Workspace::Present;
     }
-    let parent_holds_something = Path::new(&entry.workspace_dir)
-        .parent()
-        .and_then(|parent| std::fs::read_dir(parent).ok())
-        .is_some_and(|mut listing| matches!(listing.next(), Some(Ok(_))));
-    if parent_holds_something {
+    if is_deleted_dir(Path::new(&entry.workspace_dir)) {
         Workspace::Deleted
     } else {
         Workspace::Unreachable
     }
+}
+
+/// Whether the missing `dir` was deleted: its parent still holds something else.
+fn is_deleted_dir(dir: &Path) -> bool {
+    dir.parent()
+        .and_then(|parent| std::fs::read_dir(parent).ok())
+        .is_some_and(|mut listing| matches!(listing.next(), Some(Ok(_))))
 }
 
 /// Drops the tracked entries that have nothing left to clean, and removes any managed
@@ -732,6 +808,7 @@ mod tests {
             workspace_dir: gone.to_string_lossy().into_owned(),
             file_path: gone.join("GEMINI.md").to_string_lossy().into_owned(),
             created_file: true,
+            user_file: false,
             exclude_path: Some(added.exclude_path.to_string_lossy().into_owned()),
             exclude_entry: Some(added.entry),
             updated_at: "2026-01-01T00:00:00.000Z".into(),
@@ -769,6 +846,7 @@ mod tests {
             workspace_dir: dir.to_string_lossy().into_owned(),
             file_path: dir.join("GEMINI.md").to_string_lossy().into_owned(),
             created_file: true,
+            user_file: false,
             exclude_path: exclude.map(|e| e.exclude_path.to_string_lossy().into_owned()),
             exclude_entry: exclude.map(|e| e.entry.clone()),
             updated_at: "2026-01-01T00:00:00.000Z".into(),
@@ -802,7 +880,8 @@ mod tests {
             &exclude,
             "/GEMINI.md"
         ));
-        std::fs::write(main.join("GEMINI.md"), "rules\n")?;
+        let block = crate::utils::swarm_rules::render_workspace_swarm_rules_block("cli");
+        std::fs::write(main.join("GEMINI.md"), block)?;
         assert!(has_live_worktree_using_exclude_entry(
             &exclude,
             "/GEMINI.md"
