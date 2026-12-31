@@ -1,5 +1,7 @@
 """Tests for reminder_trial.py."""
 
+import contextlib
+import io
 import json
 import tempfile
 import unittest
@@ -110,6 +112,14 @@ class IdentityTest(unittest.TestCase):
             "agy-fast --cli search --help": False,
             "agy-fast --cli outline -h; agy-fast --cli pack a.rs": True,
             "agy-fast --cli search --text --help": True,
+            "agy-fast --cli search --text=x --help": False,
+            "agy-fast --cli edit --diff --help": False,
+            "agy-fast --cli edit --stdin <<'EOF'\n{\"new\": \"don't\"}\nEOF": True,
+            "cat <<EOF | agy-fast --cli edit --stdin\nit's\nEOF": True,
+            "cat > run.sh <<-\"END\"\nagy-fast --cli search --text a\n\tEND\necho done": False,
+            "cat > a <<EOF\nEOF\nagy-fast --cli check": True,
+            "cat > a <<EOF\nx\nEOF\nagy-fast --cli check": True,
+            "agy-fast --cli edit --stdin <<< '{}'": True,
             "agy-fast --cli check -- cargo --help": True,
             "agy-fast --cli search --text x | grep -h y": True,
             "agy-fast \\\n  --cli search --text foo": True,
@@ -140,7 +150,7 @@ class LoadTest(unittest.TestCase):
 
 
     def test_skips_a_replaced_transcript(self):
-        # The hash of the Rust side, so that both keep the same function.
+        # `anchor.rs` tests the same value, so that both keep the same function.
         self.assertEqual(trial.fnv1a64(b"a"), "af63dc4c8601ec8c")
         with tempfile.TemporaryDirectory() as tmp:
             transcript, log = Path(tmp, "t.jsonl"), Path(tmp, "log.jsonl")
@@ -163,6 +173,19 @@ class LoadTest(unittest.TestCase):
             log.write_text(json.dumps(row) + "\n", encoding="utf-8")
             transcript.write_bytes(before + after)
             self.assertIn("1 decisions of an earlier", trial.report(*trial.load(log, 1), 1))
+
+
+    def test_a_damaged_offset_does_not_stop_the_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            transcript, log = Path(tmp, "t.jsonl"), Path(tmp, "log.jsonl")
+            transcript.write_text(json.dumps(turn(FAST)) + "\n", encoding="utf-8")
+            base = {"arm": "sent", "transcriptPath": str(transcript)}
+            log.write_text("".join(json.dumps({**base, "offset": offset}) + "\n"
+                                   for offset in ("3", 1.5, True, -1, None, 0)), encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()) as warnings:
+                done, skipped = trial.load(log, 1)
+            self.assertEqual((len(done["sent"]), skipped["sent"]), (1, 1))
+            self.assertEqual(warnings.getvalue().count("unreadable"), 4)
 
 
 class VerdictTest(unittest.TestCase):

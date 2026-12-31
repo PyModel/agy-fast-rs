@@ -27,7 +27,12 @@ FAST_SERVERS = ("fast", "agy-fast_fast", "agy-fast")
 FAST_PROGRAMS = ("agy-fast", "agy-fast-mcp", "agy-fast.exe", "agy-fast-mcp.exe")
 CLI_TOOLS = ("search", "batch_search", "outline", "quick_outline", "slice", "slices", "read_slices",
              "pack", "edit", "apply_edits", "check", "checks", "run_checks")
+# Options whose value can be the text `--help`.
+CLI_TEXT_OPTIONS = ("--text", "--regex", "--symbol", "--related", "--bm25", "--glob", "--fuzzy",
+                    "--git", "--pattern", "--query", "--old", "--new")
 FINGERPRINT_BYTES = 64
+# `<<EOF` up to its last line. Group 3 is the rest of the first line, which is still a command.
+HEREDOC = re.compile(r"""(?<!<)<<-?[ \t]*(['"]?)(\w+)\1([^\n]*)\n(?:.*?\n)??[ \t]*\2[ \t]*\r?(?=\n|$)""", re.S)
 ENV_OPTIONS_WITH_VALUE = ("-u", "--unset", "-C", "--chdir")
 SERVER_KEYS = ("ServerName", "serverName", "server_name", "server", "mcpServer", "mcp_server")
 TOOL_KEYS = ("ToolName", "toolName", "tool_name", "name")
@@ -72,8 +77,7 @@ def runs_tool(program, words):
     for word in words[2:]:
         if word == "--" or is_separator(word):
             break
-        # Right after another option, it is the value of that option.
-        if word in ("-h", "--help") and not previous.startswith("-"):
+        if word in ("-h", "--help") and previous not in CLI_TEXT_OPTIONS:
             return False
         previous = word
     return True
@@ -81,6 +85,7 @@ def runs_tool(program, words):
 
 def runs_fast_cli(command):
     """Whether the shell runs a tool with `agy-fast --cli`, and does not only mention it."""
+    command = HEREDOC.sub(r"\3", command)
     # An unescaped backslash at the end of a line continues it.
     command = re.sub(r"(?<!\\)((?:\\\\)*)\\\r?\n", r"\1", command)
     # A backslash before a letter is a Windows path. The lexer would drop it.
@@ -227,6 +232,8 @@ def load(log, window):
             arm = row["arm"]
             if arm not in ARMS:
                 continue
+            if type(row.get("offset")) not in (int, type(None)) or (row.get("offset") or 0) < 0:
+                raise ValueError("offset")
         except (ValueError, KeyError, TypeError):
             print("warning: skipped an unreadable log line", file=sys.stderr)
             continue

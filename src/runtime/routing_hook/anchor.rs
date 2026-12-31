@@ -119,3 +119,14 @@ fn hashes(file: &mut std::fs::File, end_offset: u64) -> Option<(u64, u64)> {
     };
     Some((fnv1a64(&head), fnv1a64(&tail)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `scripts/reminder_trial.py` computes the same hashes, and its tests hold this value too.
+    #[test]
+    fn the_hash_is_the_one_that_the_trial_script_computes() {
+        assert_eq!(format!("{:016x}", fnv1a64(b"a")), "af63dc4c8601ec8c");
+    }
+}
