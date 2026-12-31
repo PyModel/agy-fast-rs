@@ -76,6 +76,64 @@ fn load_state(path: &Path) -> Result<SwarmRulesStateFile, ()> {
     }
 }
 
+/// The turn of one process to change the state file.
+struct StateTurn {
+    lock: UpdateLockGuard,
+    path: PathBuf,
+}
+
+impl StateTurn {
+    /// Fails when someone deleted the lock file, because another process can then have a turn too,
+    /// and this would overwrite what it saved. The next session syncs again.
+    fn save(&self, state: &SwarmRulesStateFile) -> Result<(), ()> {
+        if !self.lock.is_current() {
+            return Err(());
+        }
+        save_state(&self.path, state)
+    }
+}
+
+/// Adds `record`, an exclusion that is still to remove, to the state of a new turn. The turn that
+/// made the exclusion is lost, and without the record no cleanup would find it.
+fn keep_exclusion(cache_dir: &Path, record: &SwarmRulesTrackedEntry) -> Result<(), ()> {
+    // A turn is lost only when someone deletes the lock file during it.
+    const MAX_TURNS: usize = 3;
+    for _ in 0..MAX_TURNS {
+        let turn = StateTurn {
+            lock: acquire_swarm_rules_lock(cache_dir).ok_or(())?,
+            path: cache_dir.join(SWARM_RULES_STATE_FILENAME),
+        };
+        let mut state = load_state(&turn.path)?;
+        let is_same = |entry: &SwarmRulesTrackedEntry| {
+            entry.exclude_path == record.exclude_path && entry.exclude_entry == record.exclude_entry
+        };
+        if state.entries.iter().any(is_same) {
+            return Ok(());
+        }
+        let exclusion = record
+            .exclude_path
+            .as_deref()
+            .zip(record.exclude_entry.as_deref());
+        state.entries = prune_stale_tracked_entries_sync(
+            state.entries,
+            exclusion,
+            // The record takes one place.
+            SWARM_RULES_MAX_TRACKED - 1,
+        );
+        if state.entries.len() >= SWARM_RULES_MAX_TRACKED {
+            return Err(());
+        }
+        state.entries.insert(0, record.clone());
+        if turn.save(&state).is_ok() {
+            return Ok(());
+        }
+        if turn.lock.is_current() {
+            return Err(());
+        }
+    }
+    Err(())
+}
+
 fn save_state(path: &Path, state: &SwarmRulesStateFile) -> Result<(), ()> {
     let mut payload = serde_json::to_string_pretty(state).map_err(|_| ())?;
     payload.push('\n');
@@ -171,7 +229,7 @@ pub(super) enum CommitOutcome {
 }
 
 pub(super) fn commit_swarm_rules_sync(
-    _guard: UpdateLockGuard,
+    lock: UpdateLockGuard,
     cache_dir: &Path,
     gemini_path: &Path,
     previous: Option<&str>,
@@ -179,8 +237,11 @@ pub(super) fn commit_swarm_rules_sync(
     git_target: Option<&(PathBuf, String)>,
     still_enabled: impl FnOnce() -> bool,
 ) -> Result<CommitOutcome, ()> {
-    let state_path = cache_dir.join(SWARM_RULES_STATE_FILENAME);
-    let state = load_state(&state_path)?;
+    let turn = StateTurn {
+        lock,
+        path: cache_dir.join(SWARM_RULES_STATE_FILENAME),
+    };
+    let state = load_state(&turn.path)?;
     let target = git_target.map(|(dir, rel)| exclude_target(dir, rel));
     let exclude = target
         .as_ref()
@@ -204,16 +265,16 @@ pub(super) fn commit_swarm_rules_sync(
     }
     // Keep the exclusion reserved until publication or rollback finishes. Pruning
     // above takes its own short-lived locks, one repository at a time.
-    let _repo_guard = exclude
+    let repo_guard = exclude
         .map(|e| lock_git_exclude(&e.exclude_path).ok_or(()))
         .transpose()?;
     // Register before publishing either change, so cleanup can find it after interruption.
     if next != state {
-        save_state(&state_path, &next)?;
+        turn.save(&next)?;
     }
     let rollback_registration = || {
         if next != state {
-            let _ = save_state(&state_path, &state);
+            let _ = turn.save(&state);
         }
     };
     let mut added = None;
@@ -243,7 +304,14 @@ pub(super) fn commit_swarm_rules_sync(
             // Reuse the slot reserved by register, even when the list is full.
             let mut pending = next;
             detach_workspace(pending.entries.first_mut().ok_or(())?);
-            save_state(&state_path, &pending)?;
+            if turn.save(&pending).is_err() {
+                if turn.lock.is_current() {
+                    return Err(());
+                }
+                // Every process takes the state lock before the lock of a repository.
+                drop(repo_guard);
+                keep_exclusion(cache_dir, pending.entries.first().ok_or(())?)?;
+            }
             if !managed {
                 return Err(());
             }
@@ -385,6 +453,88 @@ mod tests {
             saved.entries[0].exclude_entry.as_deref(),
             Some("/GEMINI.md")
         );
+        Ok(())
+    }
+
+    /// Someone deletes the cache during a sync, and another session saves its own entry.
+    #[cfg(unix)]
+    #[test]
+    fn swarm_rules_rollback_keeps_the_entry_of_a_later_turn() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let cache = root.join("cache");
+        let missing = || std::io::Error::other("missing lock");
+        let rules = UpsertMarkedResult {
+            changed: true,
+            content: "rules\n".to_owned(),
+        };
+        let sync = |lock, name: &str, still_enabled: &dyn Fn() -> bool| {
+            let path = root.join(name);
+            commit_swarm_rules_sync(lock, &cache, &path, None, &rules, None, still_enabled)
+        };
+        let first = acquire_swarm_rules_lock(&cache).ok_or_else(missing)?;
+        // The first session is disabled at the end, so it takes its registration back.
+        let result = sync(first, "first.md", &|| {
+            let saved = fs::remove_dir_all(&cache).is_ok()
+                && acquire_swarm_rules_lock(&cache)
+                    .is_some_and(|second| sync(second, "second.md", &|| true).is_ok());
+            assert!(saved, "the second session did not save");
+            false
+        });
+        assert!(matches!(result, Ok(CommitOutcome::Disabled)));
+        let state = load_state(&cache.join(SWARM_RULES_STATE_FILENAME))
+            .map_err(|()| std::io::Error::other("unreadable state"))?;
+        assert_eq!(state.entries.len(), 1);
+        assert!(state.entries[0].file_path.ends_with("second.md"));
+        Ok(())
+    }
+
+    /// The same, while the exclusion of the first session cannot be removed.
+    #[cfg(unix)]
+    #[test]
+    fn swarm_rules_lost_turn_keeps_its_pending_exclusion() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let cache = root.join("cache");
+        let git = root.join(".git");
+        fs::create_dir(&git)?;
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n")?;
+        let exclude = git.join("info/exclude");
+        let missing = || std::io::Error::other("missing lock");
+        let rules = UpsertMarkedResult {
+            changed: true,
+            content: "rules\n".to_owned(),
+        };
+        let first = acquire_swarm_rules_lock(&cache).ok_or_else(missing)?;
+        let result = commit_swarm_rules_sync(
+            first,
+            &cache,
+            &root.join("GEMINI.md"),
+            None,
+            &rules,
+            Some(&(git, "GEMINI.md".to_owned())),
+            || {
+                let other = root.join("other");
+                let saved = fs::remove_dir_all(&cache).is_ok()
+                    && fs::create_dir(&other).is_ok()
+                    && acquire_swarm_rules_lock(&cache).is_some_and(|second| {
+                        let path = other.join("GEMINI.md");
+                        commit_swarm_rules_sync(second, &cache, &path, None, &rules, None, || true)
+                            .is_ok()
+                    })
+                    && fs::write(&exclude, [0xff]).is_ok();
+                assert!(saved, "the second session did not save");
+                false
+            },
+        );
+        assert!(result.is_err());
+        let entries = load_state(&cache.join(SWARM_RULES_STATE_FILENAME))
+            .map_err(|()| std::io::Error::other("unreadable state"))?
+            .entries;
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].is_exclude_only());
+        assert_eq!(entries[0].exclude_entry.as_deref(), Some("/GEMINI.md"));
+        assert!(entries[1].file_path.ends_with("other/GEMINI.md"));
         Ok(())
     }
 

@@ -21,6 +21,7 @@ use super::{
     config, escape_posix_double_quoted, lstat_safe, mcp_config, read_file_nofollow_bounded_string,
     write_file_atomically,
 };
+use crate::phase2::updater::UpdateLockGuard;
 use crate::utils::fs_utils::{ResolvedCacheDir, main_home_cache_dir, resolve_agy_fast_cache_dir};
 use crate::utils::rules_profile::{
     RulesProfile, detect_installed_rules_profile, parse_rules_profile, render_compact_plugin_rules,
@@ -357,7 +358,7 @@ fn cleanup_tracked_home(home: &ResolvedCacheDir) -> std::io::Result<SwarmCleanup
         ));
     };
     // Each home is locked and released separately, including across aliased profiles.
-    let _guard = try_acquire_swarm_rules_lock(&safe).map_err(|miss| match miss {
+    let turn = try_acquire_swarm_rules_lock(&safe).map_err(|miss| match miss {
         SwarmRulesLockError::Busy(lock) => Error::new(
             ErrorKind::WouldBlock,
             format!(
@@ -420,17 +421,39 @@ fn cleanup_tracked_home(home: &ResolvedCacheDir) -> std::io::Result<SwarmCleanup
             }
         }
     }
-    s.remaining_entries = rem.len();
-    if rem.is_empty() {
-        fs::remove_file(&sp)
-            .map_err(|e| at_state(e.kind(), format!("could not be deleted ({e}).")))?;
-    } else {
-        *entries = rem;
-        let txt = serde_json::to_string(&state)?;
-        write_file_atomically(&sp, &format!("{txt}\n"), Some(0o600))
-            .map_err(|e| at_state(ErrorKind::Other, format!("could not be updated ({e}).")))?;
-    }
+    save_cleanup(&turn, &sp, state, rem, &mut s)?;
     Ok(s)
+}
+
+/// Saves the entries that are still to clean, or deletes the state file when there are none.
+fn save_cleanup(
+    turn: &UpdateLockGuard,
+    sp: &Path,
+    mut state: Value,
+    rem: Vec<Value>,
+    s: &mut SwarmCleanupSummary,
+) -> std::io::Result<()> {
+    let failed = |kind, what: &str, e: &dyn std::fmt::Display| {
+        std::io::Error::new(kind, format!("{}: {what} ({e}).", sp.display()))
+    };
+    s.remaining_entries = rem.len();
+    if !turn.is_current() {
+        // Another process can have a turn since then, and the file can be its state.
+        s.problems.push(format!(
+            "{}: the cache folder was deleted during the cleanup, so agy-fast did not change this file.",
+            sp.display()
+        ));
+        // The file can list more workspaces, so this home is not finished.
+        s.remaining_entries += 1;
+        return Ok(());
+    }
+    if rem.is_empty() {
+        return fs::remove_file(sp).map_err(|e| failed(e.kind(), "could not be deleted", &e));
+    }
+    state["entries"] = Value::Array(rem);
+    let txt = serde_json::to_string(&state)?;
+    write_file_atomically(sp, &format!("{txt}\n"), Some(0o600))
+        .map_err(|e| failed(std::io::ErrorKind::Other, "could not be updated", &e))
 }
 
 /// Whether nothing is at the path that gave `error`: it is missing, or a folder on the way to
@@ -612,6 +635,33 @@ mod tests {
         assert_eq!(cleanup_tracked_home(&home)?.cleaned_excludes, 1);
         assert_eq!(fs::read_to_string(exclude)?.trim(), "*.log");
         assert!(!state.exists());
+        Ok(())
+    }
+
+    /// Someone deletes the cache during a cleanup, and another session saves its state.
+    #[cfg(unix)]
+    #[test]
+    fn a_cleanup_keeps_the_state_of_a_later_turn() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let cache = fs::canonicalize(tmp.path())?.join("cache");
+        let sp = cache.join(SWARM_RULES_STATE_FILENAME);
+        let lock = || try_acquire_swarm_rules_lock(&cache).map_err(|e| format!("{e:?}"));
+        let first = lock()?;
+        fs::remove_dir_all(&cache)?;
+        let second = lock()?;
+        fs::write(&sp, "second")?;
+        let state = || json!({"version": 1, "entries": []});
+        for rem in [vec![], vec![json!({"filePath": "first"})]] {
+            let mut s = SwarmCleanupSummary::default();
+            let left = rem.len();
+            save_cleanup(&first, &sp, state(), rem, &mut s)?;
+            assert_eq!(fs::read_to_string(&sp)?, "second");
+            assert_eq!(s.remaining_entries, left + 1);
+            assert!(s.problems[0].contains("deleted during the cleanup"));
+        }
+        let mut s = SwarmCleanupSummary::default();
+        save_cleanup(&second, &sp, state(), Vec::new(), &mut s)?;
+        assert!(!sp.exists());
         Ok(())
     }
 

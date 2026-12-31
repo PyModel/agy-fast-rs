@@ -15,6 +15,11 @@ use crate::utils::workspace_cache::{is_racy_mtime, lock_recover, now_ms_u128};
 
 const MAX_GIT_CONFIG_BYTES: u64 = 256 * 1024;
 
+/// Whether every change of a file changes its fingerprint. Stable Rust does not report the change
+/// time of a file on Windows, and a copy over a file can keep its size and all other times. The
+/// configuration is a small file, so it is read each time there.
+const FINGERPRINT_SHOWS_EVERY_CHANGE: bool = cfg!(unix);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GlobalConfigInputs {
     home: Option<PathBuf>,
@@ -172,17 +177,18 @@ fn resolve_configured_excludes_file(
         configs[0].as_deref().and_then(stat_config_fingerprint),
         configs[1].as_deref().and_then(stat_config_fingerprint),
     ];
-    let has_racy = fingerprints
-        .iter()
-        .flatten()
-        .any(|&fp| is_racy_mtime(fp, now_ms));
+    let cacheable = FINGERPRINT_SHOWS_EVERY_CHANGE
+        && !fingerprints
+            .iter()
+            .flatten()
+            .any(|&fp| is_racy_mtime(fp, now_ms));
     let inputs = GlobalConfigInputs {
         home: home.map(Path::to_path_buf),
         xdg: xdg.map(Path::to_path_buf),
         configs,
         fingerprints,
     };
-    if !has_racy {
+    if cacheable {
         let guard = lock_recover(cache_slot);
         if let Some(cached) = guard.as_ref()
             && cached.inputs == inputs
@@ -213,7 +219,7 @@ fn resolve_configured_excludes_file(
             ConfigRead::Failed => matches_key = false,
         }
     }
-    if !has_racy && matches_key {
+    if cacheable && matches_key {
         *lock_recover(cache_slot) = Some(CachedGlobalConfig {
             inputs,
             configured: configured.clone(),
@@ -465,9 +471,11 @@ mod tests {
         assert_eq!(read_once(&mut reads), Some(ignore_a.display().to_string()));
         assert_eq!(reads, 1);
 
-        // Second call with unchanged metadata hits cache without re-reading `.gitconfig`.
+        // Second call with unchanged metadata hits cache without re-reading `.gitconfig`, where
+        // metadata can prove that.
+        let per_call = usize::from(!FINGERPRINT_SHOWS_EVERY_CHANGE);
         assert_eq!(read_once(&mut reads), Some(ignore_a.display().to_string()));
-        assert_eq!(reads, 1);
+        assert_eq!(reads, 1 + per_call);
 
         // Editing `.gitconfig` invalidates the cache and reflects the new excludesFile.
         std::fs::write(&gitconfig, format_gitconfig(&ignore_b))?;
@@ -477,11 +485,11 @@ mod tests {
             .open(&gitconfig)?
             .set_modified(t2)?;
         assert_eq!(read_once(&mut reads), Some(ignore_b.display().to_string()));
-        assert_eq!(reads, 2);
+        assert_eq!(reads, 2 + per_call);
 
         // Repeated call after edit hits the refreshed cache.
         assert_eq!(read_once(&mut reads), Some(ignore_b.display().to_string()));
-        assert_eq!(reads, 2);
+        assert_eq!(reads, 2 + 2 * per_call);
 
         // Racy mtime (same millisecond as `now_ms`) bypasses the cache so rapid edits are visible.
         let racy_now = 1_700_000_005_000_u128;
@@ -620,6 +628,42 @@ mod tests {
             resolve(&mut read_gitconfig_excludes_file).as_deref(),
             Some("~/.moved")
         );
+        Ok(())
+    }
+
+    /// A copy over the file can keep its size and both times that Windows reports.
+    #[test]
+    fn global_config_change_with_the_same_size_and_times_is_seen()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write;
+        use std::time::{Duration, SystemTime};
+
+        let tmp = tempfile::tempdir()?;
+        let gitconfig = tmp.path().join(".gitconfig");
+        let slot: Mutex<Option<CachedGlobalConfig>> = Mutex::new(None);
+        std::fs::write(&gitconfig, "")?;
+        for value in ["~/.one", "~/.two", "~/.six"] {
+            // Longer than one step of the clock that stamps a change on Linux.
+            std::thread::sleep(Duration::from_millis(30));
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&gitconfig)?;
+            write!(file, "[core]\n\texcludesFile = {value}\n")?;
+            file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))?;
+            drop(file);
+            for _ in 0..2 {
+                let seen = resolve_configured_excludes_file(
+                    Some(tmp.path()),
+                    None,
+                    [Some(gitconfig.clone()), None],
+                    1_700_000_010_000,
+                    &slot,
+                    read_gitconfig_excludes_file,
+                );
+                assert_eq!(seen.as_deref(), Some(value));
+            }
+        }
         Ok(())
     }
 }

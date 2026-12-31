@@ -10,6 +10,7 @@ pub mod hygiene;
 pub mod install;
 mod install_swap;
 pub mod mcp_config;
+mod plugin_lock;
 mod recovery;
 pub mod rules;
 pub mod shims;
