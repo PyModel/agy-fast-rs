@@ -4,6 +4,25 @@ All notable changes to `agy-fast-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0](https://github.com/PyModel/agy-fast-rs/compare/v0.17.0...v0.18.0) (2026-12-31)
+
+
+### Bug Fixes
+
+* **doctor:** name the action that helps with telemetry of another version ([54688e8](https://github.com/PyModel/agy-fast-rs/commit/54688e823754fd89144d8fe50b3deb3bb9942d56)) by @elkaix
+* **installer:** keep agy from loading the staged plugin as a second server ([5f76ff4](https://github.com/PyModel/agy-fast-rs/commit/5f76ff49a8f898b6d2401a6e29bd1a977bfe995b)) by @elkaix
+* **scripts:** count every form of an agy-fast call in the trial ([051c204](https://github.com/PyModel/agy-fast-rs/commit/051c204c3e9d188f1b33696e748753651c9b7db6)) by @elkaix
+* **scripts:** count only tool runs and skip replaced transcripts in the trial ([96351fd](https://github.com/PyModel/agy-fast-rs/commit/96351fda07ee0e31e3c1076fdf8550c6c299ff2d)) by @elkaix
+* **scripts:** ignore heredoc text and damaged offsets in the trial ([da08b0a](https://github.com/PyModel/agy-fast-rs/commit/da08b0a16a6fa33f6b54126a07f3a76a6dbcd2b6)) by @elkaix
+* **scripts:** match the plugin's call identity rules in the trial ([86ffdd9](https://github.com/PyModel/agy-fast-rs/commit/86ffdd9e70001dff0334180fefe27dc5db1a6db1)) by @elkaix
+* **search:** take the pattern of a glob query from glob when it has none ([4edfe32](https://github.com/PyModel/agy-fast-rs/commit/4edfe32ac13aee810fbdfaf6ad4b67db5b80f342)) by @elkaix
+
+
+### Documentation
+
+* correct the token limits of the large-context notice ([fe5b562](https://github.com/PyModel/agy-fast-rs/commit/fe5b5620ad465fdc5ee5bafc7dceccfad87419be)) by @elkaix
+* correct the token limits of the large-context notice ([99819fb](https://github.com/PyModel/agy-fast-rs/commit/99819fb4fbc28ab31bf3d02337dd6a08ee5f6536)) by @elkaix
+
 ## [0.17.0](https://github.com/PyModel/agy-fast-rs/compare/v0.16.0...v0.17.0) (2026-12-31)
 
 
