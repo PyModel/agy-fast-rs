@@ -249,7 +249,7 @@ impl Recorder {
             return;
         }
         self.lost = self.lost.saturating_add(count);
-        writer::report_loss_once();
+        writer::LOSS_WARNING.give();
     }
 }
 

@@ -16,6 +16,7 @@ mod recorder;
 pub mod redact;
 mod stats;
 pub mod storage;
+mod warning;
 pub mod writer;
 
 pub use attribution::{

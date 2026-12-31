@@ -3,9 +3,15 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+#[cfg(unix)]
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use agy_fast::runtime::mcp_server_core::{AgyFastServerOptions, create_agy_fast_server};
+#[cfg(unix)]
+use agy_fast::utils::telemetry::TelemetryPaths;
 use agy_fast::utils::telemetry::{
     flush_background, is_telemetry_enabled, read_events, resolve_telemetry_paths,
 };
@@ -64,19 +70,25 @@ async fn a_running_server_follows_the_saved_setting() -> TestResult {
     Ok(())
 }
 
-/// The process ends before the writer gives up on a store that another process has locked.
+/// Holds the lock of the store, as another process can.
 #[cfg(unix)]
-#[test]
-fn a_server_that_ends_with_unwritten_calls_warns_once() -> TestResult {
+fn lock_store(paths: &TelemetryPaths) -> std::io::Result<fs::File> {
     use rustix::fs::{FlockOperation, flock};
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::process::{Command, Stdio};
-    use std::time::Instant;
 
-    let tmp = tempfile::tempdir()?;
-    let root = fs::canonicalize(tmp.path())?;
-    let env = env_of(&root);
-    let paths = resolve_telemetry_paths(Some(&env)).ok_or("no telemetry paths")?;
+    let file = fs::File::create(paths.telemetry_dir.join(".rotate.lock"))?;
+    flock(&file, FlockOperation::LockExclusive)?;
+    Ok(file)
+}
+
+/// Starts the real server with this `stderr` and waits for the answer to one call.
+#[cfg(unix)]
+fn server_after_one_call(
+    root: &Path,
+    env: &HashMap<String, String>,
+    stderr: Stdio,
+) -> Result<(Child, ChildStdin), Box<dyn std::error::Error>> {
+    use std::io::{BufRead, BufReader, Write};
+
     fs::write(root.join("a.rs"), "pub fn ok_fn() -> u32 { 7 }\n")?;
     let call = json!({
         "jsonrpc": "2.0",
@@ -84,30 +96,42 @@ fn a_server_that_ends_with_unwritten_calls_warns_once() -> TestResult {
         "method": "tools/call",
         "params": { "name": "quick_outline", "arguments": { "cwd": root, "paths": ["a.rs"] } }
     });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agy-fast-mcp"))
+        .current_dir(root)
+        .env_clear()
+        .envs(env)
+        .env("PATH", "/usr/bin:/bin")
+        .env("AGY_FAST_AUTO_UPDATE", "off")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(stderr)
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let mut stdout = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+    writeln!(stdin, "{call}")?;
+    let mut answer = String::new();
+    stdout.read_line(&mut answer)?;
+    assert!(answer.contains("ok_fn"), "{answer}");
+    Ok((child, stdin))
+}
+
+/// The process ends before the writer gives up on a store that another process has locked.
+#[cfg(unix)]
+#[test]
+fn a_server_that_ends_with_unwritten_calls_warns_once() -> TestResult {
+    use std::io::Read;
+
+    let tmp = tempfile::tempdir()?;
+    let root = fs::canonicalize(tmp.path())?;
+    let env = env_of(&root);
+    let paths = resolve_telemetry_paths(Some(&env)).ok_or("no telemetry paths")?;
     // The first server makes the store, which the second one finds locked.
     let mut lock = None;
     for is_locked in [false, true] {
         if is_locked {
-            let file = fs::File::create(paths.telemetry_dir.join(".rotate.lock"))?;
-            flock(&file, FlockOperation::LockExclusive)?;
-            lock = Some(file);
+            lock = Some(lock_store(&paths)?);
         }
-        let mut child = Command::new(env!("CARGO_BIN_EXE_agy-fast-mcp"))
-            .current_dir(&root)
-            .env_clear()
-            .envs(&env)
-            .env("PATH", "/usr/bin:/bin")
-            .env("AGY_FAST_AUTO_UPDATE", "off")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let mut stdin = child.stdin.take().ok_or("no stdin")?;
-        let mut stdout = BufReader::new(child.stdout.take().ok_or("no stdout")?);
-        writeln!(stdin, "{call}")?;
-        let mut answer = String::new();
-        stdout.read_line(&mut answer)?;
-        assert!(answer.contains("ok_fn"), "{answer}");
+        let (mut child, stdin) = server_after_one_call(&root, &env, Stdio::piped())?;
         // Close it after the first attempt of the writer.
         if is_locked {
             std::thread::sleep(Duration::from_millis(500));
@@ -127,6 +151,59 @@ fn a_server_that_ends_with_unwritten_calls_warns_once() -> TestResult {
     }
     drop(lock);
     assert_eq!(read_events(&paths).events.len(), 1);
+    Ok(())
+}
+
+/// The host keeps `stderr` open and full, and never reads it.
+#[cfg(unix)]
+#[test]
+fn a_warning_that_nobody_reads_does_not_hold_up_the_exit() -> TestResult {
+    use std::io::Write;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = tempfile::tempdir()?;
+    let root = fs::canonicalize(tmp.path())?;
+    let env = env_of(&root);
+    let paths = resolve_telemetry_paths(Some(&env)).ok_or("no telemetry paths")?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&paths.telemetry_dir)?;
+    let lock = lock_store(&paths)?;
+
+    let (unread, mut stderr) = std::io::pipe()?;
+    let for_server = stderr.try_clone()?;
+    let filled = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&filled);
+    // It stops at a full pipe, and ends when `unread` closes.
+    let blocked = std::thread::spawn(move || {
+        while stderr.write_all(b"x").is_ok() {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let mut before = usize::MAX;
+    while before != filled.load(Ordering::Relaxed) || before == 0 {
+        before = filled.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    let (mut child, stdin) = server_after_one_call(&root, &env, for_server.into())?;
+    drop(stdin);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut exit = child.try_wait()?;
+    while exit.is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        exit = child.try_wait()?;
+    }
+    if exit.is_none() {
+        child.kill()?;
+        child.wait()?;
+    }
+    drop((unread, lock));
+    assert!(blocked.join().is_ok());
+    assert!(exit.is_some_and(|status| status.success()), "{exit:?}");
     Ok(())
 }
 

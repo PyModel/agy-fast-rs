@@ -5,9 +5,9 @@ use super::config::Consent;
 use super::connections::{Lease, Leases, PULSE, PendingLeases};
 use super::ledger::Ledger;
 use super::recorder::{Record, Recorder};
+use super::warning::Warning;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,6 +20,7 @@ use super::storage::{
 
 const CHANNEL_CAPACITY: usize = 512;
 const SEND_RETRY_INTERVAL: Duration = Duration::from_millis(1);
+const WARNING_TIMEOUT: Duration = Duration::from_millis(100);
 
 enum WriterMsg {
     Connection(Weak<Lease>),
@@ -77,7 +78,8 @@ impl BackgroundWriter {
 
 static BG_WRITER: OnceLock<BackgroundWriter> = OnceLock::new();
 static LEDGER: Ledger = Ledger::new();
-static HAS_WARNED: AtomicBool = AtomicBool::new(false);
+/// The first loss of a server is enough to tell the user.
+pub(super) static LOSS_WARNING: Warning = Warning::new(report_loss);
 
 fn active_policy() -> RotationPolicy {
     RotationPolicy::default()
@@ -215,13 +217,6 @@ pub(super) fn report_loss() {
     let _ = std::io::stderr().write_all(b"agy-fast: local telemetry write failed\n");
 }
 
-/// The first loss of a server is enough to tell the user.
-pub(super) fn report_loss_once() {
-    if !HAS_WARNED.swap(true, Ordering::Relaxed) {
-        report_loss();
-    }
-}
-
 pub(crate) fn oneshot_paths() -> Option<TelemetryPaths> {
     if !super::is_telemetry_enabled(None) {
         return None;
@@ -256,11 +251,13 @@ pub fn flush_background(timeout: Duration) {
 
 /// Drain the queue before the process exits, waiting about `timeout` in all (a retry sleep and
 /// thread scheduling can add a little). Losses that no later event carried are written as one gap
-/// marker. When the time ends first, the process exits before the writer can tell the user.
+/// marker. When the time ends first, the process exits before the writer can tell the user, so this
+/// does. A warning that nobody reads adds at most 100 ms.
 pub fn close_background(timeout: Duration) {
     if !settles_all(BG_WRITER.get(), &LEDGER, timeout) {
-        report_loss_once();
+        LOSS_WARNING.give();
     }
+    LOSS_WARNING.finish(WARNING_TIMEOUT);
 }
 
 /// Closes the writer. Without one, because the system refused the thread, only the ledger knows
