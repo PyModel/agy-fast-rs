@@ -15,7 +15,7 @@ use super::{
     native_binary_path, path_exists, rules,
 };
 use crate::phase2::swap_utils::{
-    backup_path_for, is_locked_err, parent_or_dot, rename_with_lock_retry,
+    Stage, backup_path_for, is_locked_err, parent_or_dot, rename_with_lock_retry,
 };
 
 pub(super) struct StageReq<'a> {
@@ -79,7 +79,7 @@ fn validate_renamed_backup(req: &StageReq<'_>, backup: &Path) -> Result<(), Stri
 }
 
 fn preserve_staged_rules_on_agy_error(
-    stage: tempfile::TempDir,
+    stage: Stage,
     agy_fallback: bool,
     restored: &[String],
     err: String,
@@ -175,16 +175,12 @@ pub(super) fn stage_and_swap(
     fs::create_dir_all(parent)
         .map_err(|e| format!("Failed to create parent dir {}: {e}", parent.display()))?;
     let dst_stat = lstat_safe(req.dst);
-    let base = req.dst.file_name().unwrap_or_else(|| PLUGIN_NAME.as_ref());
-    let stage = tempfile::Builder::new()
-        .prefix(&format!(".{}.agy-stage-", base.to_string_lossy()))
-        .tempdir_in(parent)
-        .map_err(|e| {
-            format!(
-                "Failed to create staging directory in {}: {e}. Make that directory writable and free some disk space, then run the command again.",
-                parent.display()
-            )
-        })?;
+    let stage = Stage::beside(req.dst).map_err(|e| {
+        format!(
+            "Failed to create staging directory in {}: {e}. Make that directory writable and free some disk space, then run the command again.",
+            parent.display()
+        )
+    })?;
 
     bundle::materialize_runtime_files(req.source, stage.path())?;
     bundle::apply_native_install_paths(stage.path(), req.dst, None)?;
@@ -293,18 +289,17 @@ pub(super) fn stage_and_swap(
         ));
     }
 
-    let rollback_backup =
-        |stage: tempfile::TempDir, restored: &[String], reason: String| -> String {
-            let msg = if has_existing && let Err(rb) = rename_with_lock_retry(&backup, req.dst) {
-                format!(
-                    "{reason}; failed to restore backup from {}: {rb}",
-                    backup.display()
-                )
-            } else {
-                reason
-            };
-            preserve_staged_rules_on_agy_error(stage, agy_fallback.is_some(), restored, msg)
+    let rollback_backup = |stage: Stage, restored: &[String], reason: String| -> String {
+        let msg = if has_existing && let Err(rb) = rename_with_lock_retry(&backup, req.dst) {
+            format!(
+                "{reason}; failed to restore backup from {}: {rb}",
+                backup.display()
+            )
+        } else {
+            reason
         };
+        preserve_staged_rules_on_agy_error(stage, agy_fallback.is_some(), restored, msg)
+    };
 
     // Post-rename TOCTOU check on the isolated backup before committing `stage` into `req.dst`:
     // catches concurrent saves that landed between the pre-rename check and `rename`.
@@ -341,7 +336,6 @@ pub(super) fn stage_and_swap(
             ),
         ));
     }
-    let _ = stage.keep();
 
     if has_existing {
         // Final immutability check before deleting the backup: if an open handle wrote into

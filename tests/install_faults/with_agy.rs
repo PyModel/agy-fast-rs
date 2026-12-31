@@ -165,3 +165,31 @@ fn a_profile_that_the_main_plugin_links_to_keeps_its_files() -> TestResult {
     assert!(binary(&main).is_file());
     Ok(())
 }
+
+/// A running `agy` loads each directory beside the plugin that has a `plugin.json`.
+#[test]
+fn an_install_shows_agy_no_second_plugin() -> TestResult {
+    let install = Install::new()?;
+    let main = install.plugin();
+    let plugins = main.parent().ok_or("a plugins directory")?;
+    let seen = install.tmp.path().join("seen");
+    let body = format!(
+        "[ \"$2\" = install ] && {{ for f in '{0}'/*/plugin.json '{0}'/.[!.]*/plugin.json; do \
+         [ -e \"$f\" ] && echo \"$f\"; done > '{1}'; /bin/cp -R \"$3/.\" '{2}'; exit; }}\n{3}",
+        plugins.display(),
+        seen.display(),
+        main.display(),
+        plugin_list(true)
+    );
+    stub_agy(&install, &body)?;
+    let out = install.run(&["install", "--force"])?;
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        text(&out).contains("(via agy plugin install)"),
+        "{}",
+        text(&out)
+    );
+    let expected = format!("{}\n", main.join("plugin.json").display());
+    assert_eq!(fs::read_to_string(&seen)?, expected);
+    Ok(())
+}
