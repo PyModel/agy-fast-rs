@@ -20,6 +20,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 import credit_release_contributors as credit
 import notify_release_prs as notify
 import release_config
+from release_config import Commit
 import release_github as rgh
 import retry_starved_runs as retry
 import update_homebrew_formula as brew
@@ -522,10 +523,48 @@ class RetryWorkflowTests(unittest.TestCase):
 class ReleaseConfigTests(unittest.TestCase):
     def test_a_large_set_of_fixes_gets_a_minor_version(self):
         limit = release_config.LARGE_FIX_SET
-        fixes = ["fix: a", "fix(install): b", "fix(doctor)!: c", "Fix: d"] * limit
-        others = ["docs: a", "test: b", "fixup! c", "chore(main): release 0.8.2"] * limit
+        fixes = [Commit(s) for s in ("fix: a", "fix(install): b", "fix(doctor)!: c", "Fix: d")] * limit
+        others = [Commit(s) for s in ("docs: a", "test: b", "fixup! c", "chore(main): release 0.8.2")] * limit
         self.assertEqual(release_config.choose(fixes[:limit] + others), release_config.MINOR_CONFIG)
         self.assertEqual(release_config.choose(fixes[: limit - 1] + others), release_config.DEFAULT_CONFIG)
+
+    def test_several_big_changes_get_a_minor_version(self):
+        """A squash merge makes one commit of a whole PR, so few fixes can still be a lot."""
+        big = release_config.BIG_CHANGE_LINES
+        minor, patch = release_config.MINOR_CONFIG, release_config.DEFAULT_CONFIG
+        for kinds, lines, expected in (
+            (["fix(a): x", "fix(b): y"], big, minor),
+            (["perf: x", "refactor(b): y"], big, minor),
+            (["fix(a): x", "fix(b): y"], big - 1, patch),
+            (["fix(a): x"], big * 20, patch),
+            (["fix(a): x", "test: y", "chore: z", "docs: w", "fixup! v"], big * 20, patch),
+        ):
+            with self.subTest(kinds=kinds, lines=lines):
+                self.assertEqual(release_config.choose([Commit(s, lines) for s in kinds]), expected)
+
+    def test_only_source_lines_make_a_change_big(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git = ["git", "-C", tmp, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]
+
+            def commit(subject, files):
+                for name, content in files.items():
+                    (root / name).parent.mkdir(parents=True, exist_ok=True)
+                    (root / name).write_bytes(content)
+                subprocess.run([*git, "add", "-A"], check=True)
+                subprocess.run([*git, "commit", "-qm", subject, "--no-verify"], check=True)
+
+            subprocess.run([*git, "init", "-q"], check=True)
+            text = "".join(f"{n}\n" for n in range(40)).encode()
+            commit("feat: old", {".release-please-manifest.json": b'{".": "1.2.3"}', "src/a.rs": text})
+            subprocess.run([*git, "tag", "v1.2.3"], check=True)
+            commit("fix: code", {"src/a.rs": text + b"new\n", "src/deep/b.rs": b"1\n2\n", "tests/a.rs": text, "src.md": text})
+            commit("fix: image", {"src/logo.bin": b"\0\1\2"})
+            commit("docs: only", {"README.md": text})
+            subprocess.run([*git, "mv", "src/a.rs", "src/moved.rs"], check=True)
+            commit("refactor: move", {})
+            expected = [("refactor: move", 0), ("docs: only", 0), ("fix: image", 0), ("fix: code", 3)]
+            self.assertEqual(release_config.commits_since_last_release(root), expected)
 
     def test_the_commits_are_counted_from_the_released_version(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -536,10 +575,10 @@ class ReleaseConfigTests(unittest.TestCase):
             for step in (["commit", "-qm", "fix: old"], ["tag", "v1.2.3"], ["commit", "-qm", "fix: new"]):
                 extra = ["--allow-empty", "--no-verify"] if step[0] == "commit" else []
                 subprocess.run([*git, step[0], *extra, *step[1:]], check=True)
-            self.assertEqual(release_config.subjects_since_last_release(root), ["fix: new"])
+            self.assertEqual(release_config.commits_since_last_release(root), [("fix: new", 0)])
             # A merged release PR: the manifest has the new version, and the tag comes later.
             (root / ".release-please-manifest.json").write_text('{".": "1.3.0"}', encoding="utf-8")
-            self.assertEqual(release_config.subjects_since_last_release(root), [])
+            self.assertEqual(release_config.commits_since_last_release(root), [])
 
     def test_both_configs_differ_only_in_the_versioning(self):
         read = lambda name: json.loads((release_config.ROOT / name).read_text(encoding="utf-8"))
