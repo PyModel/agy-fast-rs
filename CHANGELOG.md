@@ -4,6 +4,19 @@ All notable changes to `agy-fast-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0](https://github.com/PyModel/agy-fast-rs/compare/v0.15.0...v0.16.0) (2026-12-31)
+
+
+### ⚠ BREAKING CHANGES
+
+* **dashboard:** exit cleanly when stdout readers close early ([#120](https://github.com/PyModel/agy-fast-rs/issues/120))
+
+### Bug Fixes
+
+* **audit:** resolve UTF-8/locking bugs, hot-path bottlenecks, and CI drift ([#121](https://github.com/PyModel/agy-fast-rs/issues/121)) ([1307a0b](https://github.com/PyModel/agy-fast-rs/commit/1307a0b177a8a5863803e10cd14f345ad04e4911))
+* **dashboard:** exit cleanly when stdout readers close early ([#120](https://github.com/PyModel/agy-fast-rs/issues/120)) ([7f68214](https://github.com/PyModel/agy-fast-rs/commit/7f68214524ba44967a36ce7108b36e371c4969e2))
+* **routing:** guide lazy reads and account for host failures ([#118](https://github.com/PyModel/agy-fast-rs/issues/118)) ([15a8ff8](https://github.com/PyModel/agy-fast-rs/commit/15a8ff80b2fc93c67c544cd8356f2897b0c43db1))
+
 ## [0.15.0](https://github.com/PyModel/agy-fast-rs/compare/v0.14.0...v0.15.0) (2026-12-30)
 
 
