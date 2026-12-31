@@ -5,8 +5,8 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use crate::phase2::installer::{NATIVE_BIN_NAME, PLUGIN_NAME, lstat_safe, rules};
-use crate::phase2::swap_utils::{backup_path_for, parent_or_dot, rename_with_lock_retry};
+use crate::phase2::installer::{NATIVE_BIN_NAME, lstat_safe, rules};
+use crate::phase2::swap_utils::{Stage, backup_path_for, parent_or_dot, rename_with_lock_retry};
 use crate::phase2::updater::{
     SKIPPED_BY_USER, UpdateRunResult, hold_update_state, is_clean_plugin_git_clone_with_env, ver_eq,
 };
@@ -143,19 +143,12 @@ pub(super) fn swap_git_clone_bundle(
 ) -> Result<SwapOutcome, String> {
     let preserved = rules::snapshot_local_rules_strict(ctx.plugin_dir, "convert")?;
     let parent = parent_or_dot(ctx.plugin_dir);
-    let base = ctx.plugin_dir.file_name().map_or_else(
-        || PLUGIN_NAME.to_owned(),
-        |n| n.to_string_lossy().into_owned(),
-    );
-    let swap_stage = tempfile::Builder::new()
-        .prefix(&format!(".{base}.agy-stage-"))
-        .tempdir_in(parent)
-        .map_err(|e| {
-            format!(
-                "Failed to create sibling staging directory in {}: {e}",
-                parent.display()
-            )
-        })?;
+    let swap_stage = Stage::beside(ctx.plugin_dir).map_err(|e| {
+        format!(
+            "Failed to create sibling staging directory in {}: {e}",
+            parent.display()
+        )
+    })?;
 
     copy_staged_tree(stage, swap_stage.path())?;
     let _ = rules::restore_local_rule_files(swap_stage.path(), &preserved)?;
@@ -254,7 +247,6 @@ pub(super) fn swap_git_clone_bundle(
             ctx.plugin_dir.display()
         )));
     }
-    let _ = swap_stage.keep();
     drop(turn);
 
     // Final immutability check before deleting the backup: if an already-open handle wrote into

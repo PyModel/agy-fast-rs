@@ -372,5 +372,21 @@ fn doctor_tune_uses_24h_telemetry_window_consistently() -> TestResult {
             .any(|id| id == "telemetry-low-skeleton-cache-hit-rate"),
         "3-day-old CLI skeleton misses must not leak into 24h doctor --tune: {report}"
     );
+
+    // A record of an older version needs a prune, not another version.
+    events.push(json!({"v": 1, "ts_ms": recent_ts, "surface": "mcp", "tool": "batch_search"}));
+    write_telemetry_events(&telem_dir, &events)?;
+    let out = clean_bin_cmd(&home)
+        .args(["doctor", "--target", &target.to_string_lossy(), "--json"])
+        .env("AGY_FAST_TELEMETRY", "1")
+        .env("AGY_FAST_TELEMETRY_DIR", &telem_dir)
+        .output()?;
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    let warnings = report["warnings"].to_string();
+    assert!(warnings.contains("telemetry prune --legacy"), "{warnings}");
+    assert!(
+        !warnings.contains("Check the installed version"),
+        "{warnings}"
+    );
     Ok(())
 }

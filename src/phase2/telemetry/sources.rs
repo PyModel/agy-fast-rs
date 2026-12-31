@@ -122,7 +122,7 @@ pub fn read_all_sources() -> Vec<SourceEvents> {
     read_all_sources_with_legacy_count().0
 }
 
-pub(super) fn read_all_sources_with_legacy_count() -> (Vec<SourceEvents>, usize) {
+pub(crate) fn read_all_sources_with_legacy_count() -> (Vec<SourceEvents>, usize) {
     let mut legacy_count = 0;
     let stores = discover_telemetry_sources()
         .into_iter()

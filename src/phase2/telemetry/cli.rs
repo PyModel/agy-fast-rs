@@ -549,20 +549,9 @@ pub fn run_telemetry_cli(args: &[String]) -> u8 {
     let health = super::ReadHealth::new(&read, &filter);
     let status = u8::from(!health.coverage.is_complete());
     if status != 0 {
-        let schemas_only =
-            read.corrupt_lines == 0 && read_errors == 0 && health.dropped_events == 0;
-        let upgrade = if schemas_only && read.unsupported_lines > legacy_count {
-            " Upgrade agy-fast to read newer schema records."
-        } else {
-            ""
-        };
-        let prune = if schemas_only && legacy_count > 0 {
-            " Reload older MCP sessions, then run `agy-fast telemetry prune --legacy` to remove older schema records (newer schema records are preserved)."
-        } else {
-            ""
-        };
+        let advice = health.schema_advice(&read, legacy_count);
         eprintln!(
-            "Error: incomplete telemetry ({} unsupported schema records, {} malformed records, {read_errors} read errors, {} dropped events). Only readable records are included.{upgrade}{prune}",
+            "Error: incomplete telemetry ({} unsupported schema records, {} malformed records, {read_errors} read errors, {} dropped events). Only readable records are included.{advice}",
             read.unsupported_lines, read.corrupt_lines, health.dropped_events
         );
         if read_errors > 0 && read.files_read == 0 && !matches!(subcmd, "summary" | "errors") {

@@ -24,11 +24,11 @@ pub use decisions::{
     TelemetryDecisionContext, evaluate_telemetry_decisions,
     evaluate_telemetry_decisions_with_context,
 };
-pub(crate) use sources::merge_source_events_cow;
 pub use sources::{
     SourceEvents, SourceSummary, TelemetrySource, discover_telemetry_sources, merge_source_events,
     read_all_sources, summarize_sources,
 };
+pub(crate) use sources::{merge_source_events_cow, read_all_sources_with_legacy_count};
 
 /// Filter criteria for aggregating or exporting local telemetry events.
 #[derive(Debug, Clone, Default)]

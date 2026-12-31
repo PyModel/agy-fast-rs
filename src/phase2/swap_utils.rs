@@ -74,6 +74,43 @@ pub(crate) fn parent_or_dot(p: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+/// The directory in a stage that holds the new plugin. No bundle has an entry with this name.
+pub(crate) const STAGED_PLUGIN: &str = "plugin";
+
+/// A new plugin directory on the volume of its target, which a rename can move into place.
+///
+/// The files are one level down. A running `agy` loads every directory in its plugins directory
+/// that has a `plugin.json`, also a hidden one, when an install makes it look there again. A stage
+/// with the files at its top became a second MCP server that stayed after the stage was gone.
+pub(crate) struct Stage {
+    holder: tempfile::TempDir,
+    dir: PathBuf,
+}
+
+impl Stage {
+    pub(crate) fn beside(dst: &Path) -> io::Result<Self> {
+        let base = dst
+            .file_name()
+            .map_or_else(|| PLUGIN_NAME.into(), |n| n.to_string_lossy().into_owned());
+        let holder = tempfile::Builder::new()
+            .prefix(&format!(".{base}.agy-stage-"))
+            .tempdir_in(parent_or_dot(dst))?;
+        let dir = holder.path().join(STAGED_PLUGIN);
+        std::fs::create_dir(&dir)?;
+        Ok(Self { holder, dir })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Leaves the files on disk and returns where they are.
+    pub(crate) fn keep(self) -> PathBuf {
+        let _ = self.holder.keep();
+        self.dir
+    }
+}
+
 pub(crate) fn backup_path_for(dst: &Path) -> PathBuf {
     let base = dst
         .file_name()
@@ -88,6 +125,25 @@ pub(crate) fn backup_path_for(dst: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stage_shows_no_plugin_beside_the_target() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let dst = tmp.path().join("agy-fast");
+        let stage = Stage::beside(&dst)?;
+        std::fs::write(stage.path().join("plugin.json"), "{}")?;
+        for entry in std::fs::read_dir(tmp.path())? {
+            assert!(!entry?.path().join("plugin.json").exists());
+        }
+        rename_with_lock_retry(stage.path(), &dst)?;
+        drop(stage);
+        assert!(dst.join("plugin.json").exists());
+        assert_eq!(std::fs::read_dir(tmp.path())?.count(), 1, "nothing is left");
+
+        let kept = Stage::beside(&dst)?.keep();
+        assert!(kept.is_dir() && kept.ends_with(STAGED_PLUGIN));
+        Ok(())
+    }
 
     /// Returns each result once, and then the end of the file.
     struct Scripted(std::vec::IntoIter<io::Result<&'static [u8]>>);

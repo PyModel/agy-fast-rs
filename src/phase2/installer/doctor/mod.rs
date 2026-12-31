@@ -25,7 +25,7 @@ use super::{
 };
 use crate::phase2::telemetry::{
     SourceSummary, TelemetryFilter, TelemetrySummary, aggregate_events, merge_source_events,
-    read_all_sources, summarize_sources,
+    read_all_sources_with_legacy_count, summarize_sources,
 };
 use crate::utils::fs_utils::resolve_path;
 use crate::utils::rules_profile::detect_installed_rules_profile;
@@ -102,22 +102,23 @@ pub fn inspect_telemetry_status(now_ms: u64) -> Value {
 fn inspect_telemetry_status_and_summary(
     now_ms: u64,
     include_summary: bool,
-) -> (Value, Option<TelemetrySummary>) {
+) -> (Value, Option<TelemetrySummary>, String) {
     let enabled = is_telemetry_enabled(None);
     let paths = resolve_telemetry_paths(None);
     let window = TelemetryFilter {
         since_ms: Some(now_ms.saturating_sub(TELEMETRY_WINDOW_MS)),
         ..TelemetryFilter::default()
     };
-    let stores = if enabled {
-        read_all_sources()
+    let (stores, legacy_count) = if enabled {
+        read_all_sources_with_legacy_count()
     } else {
-        Vec::new()
+        (Vec::new(), 0)
     };
     let sources = summarize_sources(&stores, &window);
     let mut merged = merge_source_events(&stores);
     merged.read_errors += usize::from(enabled && paths.is_none());
     let health = crate::phase2::telemetry::ReadHealth::new(&merged, &window);
+    let advice = health.schema_advice(&merged, legacy_count);
     let summary = if include_summary && health.coverage.is_complete() && !merged.events.is_empty() {
         let agg = aggregate_events(&merged, &window);
         (agg.calls > 0 || !agg.by_tool.is_empty()).then_some(agg)
@@ -142,7 +143,7 @@ fn inspect_telemetry_status_and_summary(
         "storageBytes": merged.total_bytes, "calls": calls, "recentErrors": errs, "errorRate": rate,
         "droppedEvents": health.dropped_events, "corruptLines": merged.corrupt_lines, "sources": sources,
     });
-    (status, summary)
+    (status, summary, advice)
 }
 
 fn is_valid_host_override(raw: &str) -> bool {
@@ -721,13 +722,19 @@ pub(crate) fn run_doctor_with_agy_probe(
         m.insert("invalidRepoEnv".into(), bad.clone());
     }
 
-    let (telemetry, telemetry_summary) = inspect_telemetry_status_and_summary(now_ms, opts.tune);
+    let (telemetry, telemetry_summary, schema_advice) =
+        inspect_telemetry_status_and_summary(now_ms, opts.tune);
     if matches!(
         telemetry["coverage"].as_str(),
         Some("partial" | "unavailable")
     ) {
+        let advice = if schema_advice.is_empty() {
+            " Check the installed version and store access."
+        } else {
+            schema_advice.as_str()
+        };
         warnings.push(format!(
-            "Telemetry is incomplete. {} unsupported schema records, {} malformed records, {} read errors, {} dropped events. Check the installed version and store access.",
+            "Telemetry is incomplete. {} unsupported schema records, {} malformed records, {} read errors, {} dropped events.{advice}",
             telemetry["unsupportedLines"], telemetry["corruptLines"], telemetry["readErrors"], telemetry["droppedEvents"]
         ));
     }

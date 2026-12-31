@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
+use super::super::swap_utils::STAGED_PLUGIN;
 use super::super::updater;
 use super::install::assert_removable_target;
 use super::plugin_lock::PluginLock;
@@ -64,7 +65,24 @@ fn leftover_kind(name: &str, base: &str) -> Option<LeftoverKind> {
 
 struct Leftover {
     path: PathBuf,
+    /// The plugin files: `path` itself, or the directory in a stage.
+    content: PathBuf,
     kind: LeftoverKind,
+}
+
+/// Where the files of a leftover are. A stage of releases up to v0.17.0 has them at its top.
+fn content_of(path: &Path) -> PathBuf {
+    let staged = path.join(STAGED_PLUGIN);
+    let is_alone = fs::read_dir(path).is_ok_and(|entries| {
+        entries.into_iter().all(|e| {
+            e.is_ok_and(|e| e.file_name() == STAGED_PLUGIN || e.file_name() == ".DS_Store")
+        })
+    });
+    if is_alone && lstat_safe(&staged).is_some_and(|m| m.is_dir()) {
+        staged
+    } else {
+        path.to_path_buf()
+    }
 }
 
 /// Directories beside `dst` that an interrupted install left there.
@@ -88,12 +106,31 @@ fn leftovers(dst: &Path) -> Vec<Leftover> {
                 meta.is_dir() && !meta.file_type().is_symlink() && is_owned_by_current_user(&meta);
             let is_clone_backup =
                 kind == LeftoverKind::Backup && updater::is_clean_plugin_git_clone(&path);
-            let is_plugin = has_only_bundle_entries(&path)
-                || assert_removable_target(&path).is_ok()
+            let content = if kind == LeftoverKind::Partial {
+                content_of(&path)
+            } else {
+                path.clone()
+            };
+            let is_plugin = has_only_bundle_entries(&content)
+                || assert_removable_target(&content).is_ok()
                 || is_clone_backup;
-            (is_own_dir && is_plugin).then_some(Leftover { path, kind })
+            (is_own_dir && is_plugin).then_some(Leftover {
+                path,
+                content,
+                kind,
+            })
         })
         .collect()
+}
+
+fn delete_leftover(leftover: &Leftover) {
+    // The plugin directory first: on Windows that moves a program that still runs out of it.
+    for dir in [&leftover.content, &leftover.path] {
+        if lstat_safe(dir).is_some() {
+            let _ = delete_plugin_tree(dir)
+                .or_else(|_| super::super::native_update::remove_dir_all_clearing_readonly(dir));
+        }
+    }
 }
 
 /// The local rules in `dir` that the plugin at `dst` does not have with the same content.
@@ -148,11 +185,9 @@ pub(super) fn clean_up_interrupted_install(
         }
     }
     for leftover in found {
-        let unsaved = unsaved_rules(&leftover.path, dst);
+        let unsaved = unsaved_rules(&leftover.content, dst);
         if unsaved.is_empty() {
-            let _ = delete_plugin_tree(&leftover.path).or_else(|_| {
-                super::super::native_update::remove_dir_all_clearing_readonly(&leftover.path)
-            });
+            delete_leftover(&leftover);
         } else if !quiet {
             eprintln!(
                 "Warning: kept {} from an interrupted install, because the plugin does not have its local rules ({}). Copy what you need into the rules directory of the plugin, then delete it.",
@@ -262,9 +297,7 @@ pub(super) fn delete_parked_programs() {
 /// Removes what interrupted installs left beside `dst`.
 pub(super) fn remove_leftovers(_lock: &PluginLock, dst: &Path) {
     for leftover in leftovers(dst) {
-        let _ = delete_plugin_tree(&leftover.path).or_else(|_| {
-            super::super::native_update::remove_dir_all_clearing_readonly(&leftover.path)
-        });
+        delete_leftover(&leftover);
     }
     #[cfg(windows)]
     delete_parked_siblings(dst);
@@ -399,6 +432,37 @@ mod tests {
         clean_up_interrupted_install(&free_lock(tmp.path())?, &dst, true)?;
         for dir in &leftovers {
             assert!(!dir.exists(), "{} has nothing of its own", dir.display());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_nested_stage_is_removed_unless_it_holds_something_of_its_own() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let dst = tmp.path().join("agy-fast");
+        bundle(&dst)?;
+        let stage = |id: &str| tmp.path().join(format!(".agy-fast.agy-stage-{id}"));
+        let staged = |id: &str| stage(id).join(STAGED_PLUGIN);
+        for id in ["plain1", "rule01", "mine01", "mine02"] {
+            bundle(&staged(id))?;
+        }
+        fs::write(stage("plain1").join(".DS_Store"), "finder")?;
+        fs::create_dir(stage("empty1"))?;
+        fs::write(staged("rule01").join("rules").join("a.local.md"), "rule")?;
+        // Beside the staged plugin, and in one that is no bundle.
+        fs::write(stage("mine01").join("notes.txt"), "mine")?;
+        fs::write(staged("mine02").join("plugin.json"), r#"{"name":"other"}"#)?;
+        fs::write(staged("mine02").join("notes.txt"), "mine")?;
+
+        clean_up_interrupted_install(&free_lock(tmp.path())?, &dst, true)?;
+        for (id, kept) in [
+            ("plain1", false),
+            ("empty1", false),
+            ("rule01", true),
+            ("mine01", true),
+            ("mine02", true),
+        ] {
+            assert_eq!(stage(id).exists(), kept, "{id}");
         }
         Ok(())
     }

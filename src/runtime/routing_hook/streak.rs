@@ -14,15 +14,13 @@ use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAcces
 use serde_json::Value;
 
 use super::MAX_REMINDER_BYTES;
-use crate::utils::fs_utils::{
-    open_regular_file_sync, read_regular_file_nofollow_bounded, write_regular_file_nofollow,
-};
+use super::anchor::TranscriptAnchor;
+use crate::utils::fs_utils::open_regular_file_sync;
 
 const READ_STREAK_BASE: usize = 3;
 const EDIT_STREAK_BASE: usize = 2;
 const STREAK_TAIL_BYTES: u64 = 256 * 1024;
-const FINGERPRINT_BYTES: u64 = 64;
-const MAX_ANCHOR_BYTES: u64 = 256;
+const EXTENSION: &str = "streak";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StreakKind {
@@ -31,20 +29,11 @@ pub(super) enum StreakKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct StreakAnchor {
-    offset: u64,
-    head_hash: u64,
-    tail_hash: u64,
-    dev: u64,
-    ino: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DueStreak {
     pub(super) kind: StreakKind,
     count: usize,
     missing_path: bool,
-    pub(super) next_anchor: StreakAnchor,
+    pub(super) next_anchor: TranscriptAnchor,
 }
 
 /// Inspect only fixed markers. Never copy transcript paths or result text into prompts.
@@ -159,28 +148,6 @@ const fn required_threshold(kind: StreakKind, reminders: usize) -> usize {
     }
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
-fn file_dev_ino(meta: &std::fs::Metadata) -> (u64, u64) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        (0, 0)
-    }
-}
-
 pub(super) fn transcript_path(payload: &Value) -> Option<&Path> {
     payload
         .get("transcriptPath")
@@ -190,81 +157,8 @@ pub(super) fn transcript_path(payload: &Value) -> Option<&Path> {
         .map(Path::new)
 }
 
-fn read_anchor(path: &Path) -> Option<StreakAnchor> {
-    let raw = read_regular_file_nofollow_bounded(path, MAX_ANCHOR_BYTES, true).ok()?;
-    let text = std::str::from_utf8(&raw).ok()?;
-    let mut parts = text.split_whitespace();
-    let offset = parts.next()?.parse::<u64>().ok()?;
-    let head_hash = u64::from_str_radix(parts.next()?, 16).ok()?;
-    let tail_hash = u64::from_str_radix(parts.next()?, 16).ok()?;
-    let dev = parts.next()?.parse::<u64>().ok()?;
-    let ino = parts.next()?.parse::<u64>().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(StreakAnchor {
-        offset,
-        head_hash,
-        tail_hash,
-        dev,
-        ino,
-    })
-}
-
-pub(super) fn save_anchor(state_dir: Option<&Path>, conversation: &str, anchor: StreakAnchor) {
-    let Some(dir) = state_dir else {
-        return;
-    };
-    let text = format!(
-        "{} {:016x} {:016x} {} {}\n",
-        anchor.offset, anchor.head_hash, anchor.tail_hash, anchor.dev, anchor.ino
-    );
-    let _ =
-        write_regular_file_nofollow(&dir.join(format!("{conversation}.streak")), text.as_bytes());
-}
-
-fn read_exact_slice(file: &mut std::fs::File, start: u64, len: u64) -> Option<Vec<u8>> {
-    let need = usize::try_from(len).ok()?;
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = vec![0u8; need];
-    file.read_exact(&mut buf).ok()?;
-    Some(buf)
-}
-
-fn anchor_hashes(file: &mut std::fs::File, end_offset: u64) -> Option<(u64, u64)> {
-    let head_len = end_offset.min(FINGERPRINT_BYTES);
-    let head = read_exact_slice(file, 0, head_len)?;
-    let tail_start = end_offset.saturating_sub(FINGERPRINT_BYTES);
-    let tail_len = end_offset.saturating_sub(tail_start);
-    let tail = if tail_start == 0 && tail_len == head_len {
-        head.clone()
-    } else {
-        read_exact_slice(file, tail_start, tail_len)?
-    };
-    Some((fnv1a64(&head), fnv1a64(&tail)))
-}
-
-fn validated_min_offset(
-    file: &mut std::fs::File,
-    file_len: u64,
-    dev: u64,
-    ino: u64,
-    saved: Option<StreakAnchor>,
-) -> u64 {
-    let Some(anchor) = saved else {
-        return 0;
-    };
-    if anchor.dev != dev || anchor.ino != ino || anchor.offset == 0 || anchor.offset > file_len {
-        return 0;
-    }
-    let Some((head_hash, tail_hash)) = anchor_hashes(file, anchor.offset) else {
-        return 0;
-    };
-    if head_hash == anchor.head_hash && tail_hash == anchor.tail_hash {
-        anchor.offset
-    } else {
-        0
-    }
+pub(super) fn save_anchor(dir: &Path, conversation: &str, anchor: TranscriptAnchor) {
+    anchor.save(dir, conversation, EXTENSION);
 }
 
 fn classify_tool_name(name: Option<&str>) -> Option<StreakKind> {
@@ -363,9 +257,10 @@ pub(super) fn detect_due_streak(
     if file_len == 0 {
         return None;
     }
-    let (dev, ino) = file_dev_ino(&meta);
-    let saved = state_dir.and_then(|dir| read_anchor(&dir.join(format!("{conversation}.streak"))));
-    let min_offset = validated_min_offset(&mut file, file_len, dev, ino, saved);
+    let min_offset = state_dir
+        .and_then(|dir| TranscriptAnchor::read(dir, conversation, EXTENSION))
+        .filter(|anchor| anchor.is_valid_in(&mut file, &meta))
+        .map_or(0, |anchor| anchor.offset);
     if min_offset >= file_len {
         return None;
     }
@@ -397,18 +292,12 @@ pub(super) fn detect_due_streak(
         return None;
     }
 
-    let (head_hash, tail_hash) = anchor_hashes(&mut file, actual_end)?;
+    let next_anchor = TranscriptAnchor::at(&mut file, &meta, actual_end)?;
     Some(DueStreak {
         kind,
         count,
         missing_path,
-        next_anchor: StreakAnchor {
-            offset: actual_end,
-            head_hash,
-            tail_hash,
-            dev,
-            ino,
-        },
+        next_anchor,
     })
 }
 
@@ -563,7 +452,7 @@ mod tests {
         let first = detect_due_streak(&payload, Some(&state_dir), conv, 0)
             .ok_or("expected initial read streak")?;
         assert_eq!((first.kind, first.count), (StreakKind::Read, 3));
-        save_anchor(Some(&state_dir), conv, first.next_anchor);
+        save_anchor(&state_dir, conv, first.next_anchor);
 
         // Unchanged file never fires twice.
         assert_eq!(detect_due_streak(&payload, Some(&state_dir), conv, 1), None);
@@ -628,7 +517,7 @@ mod tests {
                         kind,
                         count: usize::MAX,
                         missing_path: false,
-                        next_anchor: StreakAnchor {
+                        next_anchor: TranscriptAnchor {
                             offset: 0,
                             head_hash: 0,
                             tail_hash: 0,

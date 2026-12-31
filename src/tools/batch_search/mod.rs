@@ -524,7 +524,7 @@ pub async fn run_batch_search(args: &Map<String, Value>, default_cwd: &Path) -> 
     let query_maps: Vec<Map<String, Value>> = raw_queries
         .into_iter()
         .filter_map(|v| match v {
-            Value::Object(m) => Some(m),
+            Value::Object(m) => Some(with_glob_as_pattern(m)),
             _ => None,
         })
         .collect();
@@ -797,3 +797,24 @@ use execution::{
     ParsedQuery, execute_parsed_query, parse_raw_query, prepare_content_exec_query,
     render_content_query_section,
 };
+
+/// Models often send `{"type":"glob","glob":"*.rs"}`. The only possible meaning is the pattern.
+fn with_glob_as_pattern(mut query: Map<String, Value>) -> Map<String, Value> {
+    let is_glob_query = query.get("type").and_then(Value::as_str) == Some("glob");
+    let has_no_pattern = match query.get("pattern") {
+        None | Some(Value::Null) => true,
+        Some(pattern) => pattern.as_str() == Some(""),
+    };
+    let has_glob = query
+        .get("glob")
+        .and_then(Value::as_str)
+        .is_some_and(|glob| !js_trim(glob).is_empty());
+    if is_glob_query
+        && has_no_pattern
+        && has_glob
+        && let Some(glob) = query.remove("glob")
+    {
+        query.insert("pattern".to_owned(), glob);
+    }
+    query
+}

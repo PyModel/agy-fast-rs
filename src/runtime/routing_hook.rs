@@ -6,11 +6,15 @@
 //! `PreInvocation` it injects one short system message once the searches since the last agy-fast
 //! call or reminder cross a threshold that doubles after every reminder, or when the bounded
 //! recent transcript tail shows a consecutive native `read_file` (3+) or `edit_file` (2+) streak.
+//! After three reminders, each compaction allows one more, for shell searches only (`rearm`).
 //! The same event carries one notice about a large context (`context_notice`). Every path fails
 //! open with `{}`: a hint must never stop or slow a turn.
 
+mod anchor;
 mod prune;
+mod rearm;
 mod streak;
+mod trial;
 mod workspace;
 
 use std::io::Write;
@@ -70,25 +74,35 @@ enum Observed {
 }
 
 /// Searches since the last agy-fast call or reminder, and the reminders given so far.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Tally {
     since: usize,
     reminders: usize,
+    /// The context was compacted after the last reminder.
+    compacted: bool,
+    /// Reminders after a compaction since the last agy-fast call.
+    ignored: usize,
 }
 
 fn tally(markers: &[u8]) -> Tally {
-    let mut t = Tally {
-        since: 0,
-        reminders: 0,
-    };
+    let mut t = Tally::default();
     for &marker in markers {
         match marker {
             SEARCH => t.since += 1,
-            AGY_FAST | AGY_FAST_MCP => t.since = 0,
-            REMINDED => {
+            AGY_FAST | AGY_FAST_MCP => {
                 t.since = 0;
+                t.ignored = 0;
+            }
+            REMINDED | trial::WITHHELD => {
+                t.since = 0;
+                t.compacted = false;
+                if t.reminders >= MAX_REMINDERS {
+                    t.ignored += 1;
+                }
                 t.reminders += 1;
             }
+            rearm::COMPACTED => t.compacted = true,
+            rearm::RESTARTED => t.compacted = false,
             _ => {}
         }
     }
@@ -96,11 +110,16 @@ fn tally(markers: &[u8]) -> Tally {
 }
 
 fn is_due(t: Tally) -> bool {
-    t.reminders < MAX_REMINDERS
-        && t.since
-            >= FIRST_THRESHOLD
-                .checked_shl(u32::try_from(t.reminders).unwrap_or(u32::MAX))
-                .unwrap_or(usize::MAX)
+    let (allowed, first, doublings) = if t.reminders < MAX_REMINDERS {
+        (true, FIRST_THRESHOLD, t.reminders)
+    } else {
+        (t.compacted, rearm::REARM_THRESHOLD, t.ignored)
+    };
+    let threshold = u32::try_from(doublings)
+        .ok()
+        .and_then(|shift| 1_usize.checked_shl(shift))
+        .map_or(usize::MAX, |factor| first.saturating_mul(factor));
+    allowed && t.since >= threshold
 }
 
 fn is_error_status(val: &Value) -> bool {
@@ -474,6 +493,22 @@ fn session_lacks_mcp(payload: &Value, markers: &[u8]) -> bool {
             .is_some_and(|p| cli_session_may_lack_mcp(p, Instant::now() + MCP_CHECK_BUDGET))
 }
 
+/// Whether a compaction of this transcript still allows a reminder. `recorded` says that the
+/// markers have one.
+fn compaction_is_unused(dir: &Path, conversation: &str, payload: &Value, recorded: bool) -> bool {
+    match rearm::change_since_baseline(dir, conversation, payload) {
+        rearm::Change::None => recorded,
+        rearm::Change::Compacted => recorded || record_in_dir(dir, conversation, rearm::COMPACTED),
+        rearm::Change::Restarted => {
+            // The marker goes first: with a new baseline, the old compaction would look valid.
+            if !recorded || record_in_dir(dir, conversation, rearm::RESTARTED) {
+                rearm::set_baseline(dir, conversation, payload);
+            }
+            false
+        }
+    }
+}
+
 fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> String {
     // First, so that a user who turned the messages off does not pay for reading the transcript.
     if !reminders_enabled() {
@@ -499,12 +534,14 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
     {
         return notice;
     }
-    let t = tally(&markers);
+    let mut t = tally(&markers);
     if t.reminders >= MAX_REMINDERS {
-        return EMPTY.into();
+        t.compacted = dir
+            .as_deref()
+            .is_some_and(|dir| compaction_is_unused(dir, conversation, payload, t.compacted));
     }
     if is_due(t) {
-        let Some(path) = state else {
+        let Some(dir) = dir.as_deref() else {
             return EMPTY.into();
         };
         // A refused call ends a headless run, so a session that can get one gets no advice to try.
@@ -513,8 +550,22 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
         if !PlanAccess::detect(payload).suggest_reads() {
             return EMPTY.into();
         }
+        let arm = (trial::ENABLED && t.reminders >= MAX_REMINDERS).then(trial::Arm::draw);
+        let withheld = arm == Some(trial::Arm::Withheld);
+        let marker = if withheld { trial::WITHHELD } else { REMINDED };
+        // Use the compaction up first. If that fails, the same one could allow another reminder.
+        let position = rearm::set_baseline(dir, conversation, payload);
+        if t.reminders >= MAX_REMINDERS && position.is_none() {
+            return EMPTY.into();
+        }
         // Record the reminder before showing it, so a failed write cannot repeat it every call.
-        if !append_marker(&path, REMINDED) {
+        if !record_in_dir(dir, conversation, marker) {
+            return EMPTY.into();
+        }
+        if let Some(arm) = arm {
+            trial::log(dir, conversation, payload, arm, t.since, position, started);
+        }
+        if withheld {
             return EMPTY.into();
         }
         let cli = resolve_swarm_cli_command(&default_plugin_root(), None);
@@ -524,6 +575,10 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
             reminder_text(t.since, &cli)
         };
         return inject("routing_reminder", &text, payload, started);
+    }
+
+    if t.reminders >= MAX_REMINDERS {
+        return EMPTY.into();
     }
 
     let Some(due) = streak::detect_due_streak(payload, dir.as_deref(), conversation, t.reminders)
@@ -545,7 +600,8 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
     if !record_in_dir(&anchor_dir, conversation, REMINDED) {
         return EMPTY.into();
     }
-    streak::save_anchor(Some(anchor_dir.as_path()), conversation, due.next_anchor);
+    streak::save_anchor(&anchor_dir, conversation, due.next_anchor);
+    rearm::set_baseline(&anchor_dir, conversation, payload);
     let cli = resolve_swarm_cli_command(&default_plugin_root(), None);
     let text = streak::reminder_text(due, &cli, session_lacks_mcp(payload, &markers));
     inject("routing_reminder", &text, payload, started)
@@ -626,26 +682,59 @@ mod tests {
     }
 
     #[test]
+    fn a_compaction_allows_one_more_reminder_and_the_gap_doubles_while_ignored() {
+        let used = "sssrssssssrssssssssssssr";
+        let after = |tail: &str| is_due(markers(&format!("{used}{tail}")));
+        let s = |n: usize| "s".repeat(n);
+        assert!(!after(&s(500)), "no compaction");
+        assert!(!after(&format!("p{}", s(11))));
+        assert!(after(&format!("p{}", s(12))));
+        assert!(after(&format!("{}p", s(12))), "searches before it count");
+        let one = format!("p{}r", s(12));
+        assert!(!after(&format!("{one}{}", s(500))), "one per compaction");
+        let two_unused = format!("pp{}r{}", s(12), s(500));
+        assert!(!after(&two_unused), "unused ones do not add up");
+        assert!(!after(&format!("{one}p{}", s(23))), "ignored once");
+        assert!(after(&format!("{one}p{}", s(24))));
+        assert!(after(&format!("{one}sap{}", s(12))), "used again");
+        assert!(!after(&format!("{one}p{}a{}", s(24), s(11))));
+        let withheld = one.replace('r', "w");
+        assert!(!after(&format!("{withheld}p{}", s(23))));
+        assert!(after(&format!("{withheld}p{}", s(24))));
+        let many = format!("{}p{}", "r".repeat(200), s(500));
+        assert!(!after(&many), "no overflow");
+        assert!(!after(&format!("p{}q", s(12))), "its transcript is gone");
+        assert!(after(&format!("p{}qp", s(12))));
+        assert!(
+            !is_due(markers("sspp")),
+            "the first reminders keep their rule"
+        );
+    }
+
+    #[test]
     fn agy_fast_use_resets_the_count_but_not_the_reminders() {
         assert_eq!(
             markers("ssas"),
             Tally {
                 since: 1,
-                reminders: 0
+                reminders: 0,
+                ..Tally::default()
             }
         );
         assert_eq!(
             markers("sssrssa"),
             Tally {
                 since: 0,
-                reminders: 1
+                reminders: 1,
+                ..Tally::default()
             }
         );
         assert_eq!(
             markers("s?x s"),
             Tally {
                 since: 2,
-                reminders: 0
+                reminders: 0,
+                ..Tally::default()
             },
             "unknown bytes are ignored"
         );
