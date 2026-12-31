@@ -24,6 +24,15 @@ pub(crate) enum Consent {
 }
 
 impl Consent {
+    /// Whether both ask the same server.
+    pub(super) fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Granted, Self::Granted) | (Self::Saved(None), Self::Saved(None)) => true,
+            (Self::Saved(Some(a)), Self::Saved(Some(b))) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     pub(crate) fn is_granted(&self) -> bool {
         match self {
             Self::Granted => true,

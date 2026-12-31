@@ -6,11 +6,10 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::config::Consent;
+use super::ledger::Ticket;
 use super::storage::{
     Append, EVENTS_STREAM, HOOK_ATTR_STREAM, RotationPolicy, TelemetryPaths, append_line_to_stream,
     serialize_event_bounded,
@@ -27,11 +26,13 @@ pub(super) struct Record {
     pub(super) paths: TelemetryPaths,
     pub(super) policy: RotationPolicy,
     pub(super) consent: Consent,
+    /// Held only for its drop. Without one, nobody waits for this event.
+    pub(super) _ticket: Option<Ticket>,
 }
 
 impl Record {
     /// Hook observations are not calls, so a lost one is not a lost call.
-    pub(super) fn is_call(&self) -> bool {
+    fn is_call(&self) -> bool {
         !self.event.is_hook_attribution()
     }
 }
@@ -62,26 +63,25 @@ pub(super) struct Recorder {
     waiting: VecDeque<Record>,
     retry_at: Option<Instant>,
     retry_wait: Duration,
-    /// Shared with the senders, which count what the full queue refuses.
-    lost: Arc<AtomicU64>,
+    lost: u64,
     /// What a panic in the current write loses.
     at_risk: u64,
     last_target: Option<Target>,
 }
 
 impl Recorder {
-    pub(super) fn new(lost: Arc<AtomicU64>) -> Self {
-        Self::with_sink(lost, store_sink())
+    pub(super) fn new() -> Self {
+        Self::with_sink(store_sink())
     }
 
     /// `sink` decides what happens to each event.
-    pub(super) fn with_sink(lost: Arc<AtomicU64>, sink: Sink) -> Self {
+    pub(super) const fn with_sink(sink: Sink) -> Self {
         Self {
             sink,
             waiting: VecDeque::new(),
             retry_at: None,
             retry_wait: FIRST_RETRY,
-            lost,
+            lost: 0,
             at_risk: 0,
             last_target: None,
         }
@@ -90,10 +90,6 @@ impl Recorder {
     /// When the writer must wake to try the waiting events again.
     pub(super) const fn retry_at(&self) -> Option<Instant> {
         self.retry_at
-    }
-
-    pub(super) fn has_waiting_calls(&self) -> bool {
-        self.waiting.iter().any(Record::is_call)
     }
 
     pub(super) fn retry_if_due(&mut self) {
@@ -135,7 +131,8 @@ impl Recorder {
         if self.waiting.len() >= MAX_WAITING
             && let Some(oldest) = self.waiting.pop_front()
         {
-            self.lose(u64::from(oldest.is_call()));
+            // A server that shares this list can have opted out since.
+            self.lose(u64::from(oldest.is_call() && oldest.consent.is_granted()));
         }
         self.waiting.push_back(record);
         if self.retry_at.is_none() {
@@ -157,22 +154,24 @@ impl Recorder {
     /// they stay in order and one broken store does not hold up another.
     pub(super) fn drain(&mut self) {
         let mut refused: Vec<PathBuf> = Vec::new();
-        // One at a time, so a panic loses only the event that caused it.
-        for _ in 0..self.waiting.len() {
-            let Some(mut record) = self.waiting.pop_front() else {
-                break;
-            };
-            if refused.contains(&record.paths.telemetry_dir) {
-                self.waiting.push_back(record);
+        let mut at = 0;
+        while let Some(next) = self.waiting.get(at) {
+            if refused.contains(&next.paths.telemetry_dir) {
+                at += 1;
                 continue;
             }
+            // Only this one leaves the list, so a panic loses no other and changes no order.
+            let Some(mut record) = self.waiting.remove(at) else {
+                break;
+            };
             // An event that waited must not land after the user turned telemetry off.
             if !record.consent.is_granted() {
                 continue;
             }
             if self.write(&mut record) == Outcome::Refused {
                 refused.push(record.paths.telemetry_dir.clone());
-                self.waiting.push_back(record);
+                self.waiting.insert(at, record);
+                at += 1;
             }
         }
         if self.waiting.is_empty() {
@@ -186,14 +185,10 @@ impl Recorder {
     fn write(&mut self, record: &mut Record) -> Outcome {
         let is_call = record.is_call();
         let carried = if is_call {
-            self.lost.swap(0, Ordering::Relaxed)
+            std::mem::take(&mut self.lost)
         } else {
             0
         };
-        if carried > 0 {
-            // The senders count what the full queue refuses, and leave the warning to this thread.
-            writer::report_loss_once();
-        }
         let own = record.event.dropped;
         record.event.dropped = own.saturating_add(carried);
         self.at_risk = carried.saturating_add(u64::from(is_call));
@@ -203,7 +198,7 @@ impl Recorder {
             Outcome::Written => {}
             Outcome::Refused | Outcome::Denied => {
                 record.event.dropped = own;
-                self.lost.fetch_add(carried, Ordering::Relaxed);
+                self.lost = self.lost.saturating_add(carried);
             }
             Outcome::Invalid => self.lose(at_risk),
         }
@@ -220,23 +215,23 @@ impl Recorder {
         self.retry_wait = FIRST_RETRY;
         self.lose(u64::try_from(unwritten).unwrap_or(u64::MAX));
 
-        let Some(target) = self.last_target.take() else {
+        let Some(target) = &self.last_target else {
             return;
         };
-        if self.lost.load(Ordering::Relaxed) > 0 && target.consent.is_granted() {
-            writer::report_loss_once();
-            let lost = self.lost.swap(0, Ordering::Relaxed);
-            let marker = Record {
-                event: Box::new(TelemetryEvent::gap_marker(target.ws.clone(), lost)),
-                paths: target.paths.clone(),
-                policy: target.policy,
-                consent: target.consent.clone(),
-            };
-            if (self.sink)(&marker) != Outcome::Written {
-                self.lost.fetch_add(lost, Ordering::Relaxed);
-            }
+        if self.lost == 0 || !target.consent.is_granted() {
+            return;
         }
-        self.last_target = Some(target);
+        let marker = Record {
+            event: Box::new(TelemetryEvent::gap_marker(target.ws.clone(), self.lost)),
+            paths: target.paths.clone(),
+            policy: target.policy,
+            consent: target.consent.clone(),
+            _ticket: None,
+        };
+        // The count stays until the marker is there, so neither a refusal nor a panic loses it.
+        if (self.sink)(&marker) == Outcome::Written {
+            self.lost = 0;
+        }
     }
 
     /// Counts what the write that panicked would have stored.
@@ -245,11 +240,12 @@ impl Recorder {
         self.lose(at_risk);
     }
 
-    fn lose(&mut self, count: u64) {
+    /// Counts losses. The first one warns the user.
+    pub(super) fn lose(&mut self, count: u64) {
         if count == 0 {
             return;
         }
-        self.lost.fetch_add(count, Ordering::Relaxed);
+        self.lost = self.lost.saturating_add(count);
         writer::report_loss_once();
     }
 }
@@ -289,7 +285,8 @@ fn store_sink() -> Sink {
 #[cfg(test)]
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use super::super::storage::StreamLock;
     use super::*;
@@ -311,7 +308,7 @@ mod tests {
             }
             outcome
         });
-        (Recorder::with_sink(Arc::default(), sink), log)
+        (Recorder::with_sink(sink), log)
     }
 
     fn call(name: &str, store: &str) -> Record {
@@ -326,6 +323,7 @@ mod tests {
             },
             policy: RotationPolicy::default(),
             consent: Consent::Granted,
+            _ticket: None,
         }
     }
 
@@ -388,7 +386,7 @@ mod tests {
 
     #[test]
     fn a_full_list_drops_and_counts_the_oldest() {
-        let is_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let is_open = Arc::new(AtomicBool::new(false));
         let gate = Arc::clone(&is_open);
         let (mut recorder, log) = recorder(move |_, _| {
             if gate.load(Ordering::Relaxed) {
@@ -422,7 +420,7 @@ mod tests {
             let config = format!("{{\"telemetry\":{is_on}}}");
             std::fs::write(tmp.path().join("config.json"), config)
         };
-        let is_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let is_open = Arc::new(AtomicBool::new(false));
         let gate = Arc::clone(&is_open);
         let (mut recorder, log) = recorder(move |_, _| {
             if gate.load(Ordering::Relaxed) {
@@ -457,6 +455,62 @@ mod tests {
         assert_eq!(stored(&log), named(&[("after", 0)]));
         assert!(recorder.waiting.is_empty());
         Ok(())
+    }
+
+    /// Two servers of one process share the list.
+    #[test]
+    fn an_event_that_leaves_a_full_list_after_an_opt_out_is_no_loss() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let env = ["AGY_FAST_CACHE_DIR", "HOME", "USERPROFILE"];
+        let env = env.map(|key| (key.to_owned(), tmp.path().to_string_lossy().into_owned()));
+        let consent = Consent::Saved(Some(Arc::new(env.into())));
+        let (mut recorder, _) = recorder(|_, _| Outcome::Refused);
+        for _ in 0..MAX_WAITING {
+            recorder.record(Record {
+                consent: consent.clone(),
+                ..call("a", "first")
+            });
+        }
+        std::fs::write(tmp.path().join("config.json"), r#"{"telemetry":false}"#)?;
+        recorder.record(call("b", "second"));
+        assert_eq!(recorder.waiting.len(), MAX_WAITING);
+        assert_eq!(recorder.lost, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_panic_during_a_retry_changes_no_order() {
+        let is_open = Arc::new(AtomicBool::new(false));
+        let gate = Arc::clone(&is_open);
+        let (mut recorder, log) = recorder(move |event, _| match event.ws.as_str() {
+            _ if gate.load(Ordering::Relaxed) => Outcome::Written,
+            "b" => std::panic::resume_unwind(Box::new("test")),
+            _ => Outcome::Refused,
+        });
+        for (name, store) in [("a", "s"), ("b", "other"), ("c", "s")] {
+            recorder.waiting.push_back(call(name, store));
+        }
+        assert!(catch_unwind(AssertUnwindSafe(|| recorder.drain())).is_err());
+        recorder.recover_from_panic();
+        is_open.store(true, Ordering::Relaxed);
+        recorder.drain();
+        assert_eq!(stored(&log), named(&[("a", 1), ("c", 0)]));
+    }
+
+    #[test]
+    fn a_panic_at_the_marker_keeps_the_count() {
+        let (mut recorder, log) = recorder(|event, _| match event.ws.as_str() {
+            "next" => Outcome::Written,
+            _ if event.is_gap_marker() => std::panic::resume_unwind(Box::new("test")),
+            _ => Outcome::Invalid,
+        });
+        for _ in 0..2 {
+            recorder.record(call("lost", "s"));
+        }
+        assert!(catch_unwind(AssertUnwindSafe(|| recorder.close())).is_err());
+        recorder.recover_from_panic();
+        recorder.record(call("next", "s"));
+        assert_eq!(stored(&log), named(&[("next", 2)]));
     }
 
     /// The attempt waits for the lock, and the user turns telemetry off during that wait.

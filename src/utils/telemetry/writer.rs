@@ -3,11 +3,12 @@
 
 use super::config::Consent;
 use super::connections::{Lease, Leases, PULSE, PendingLeases};
+use super::ledger::Ledger;
 use super::recorder::{Record, Recorder};
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock, Weak, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -51,9 +52,7 @@ impl BackgroundWriter {
 }
 
 static BG_WRITER: OnceLock<BackgroundWriter> = OnceLock::new();
-static LOST_EVENTS: LazyLock<Arc<AtomicU64>> = LazyLock::new(Arc::default);
-/// Whether the writer thread has a call that is not in a store yet.
-static HAS_UNWRITTEN: AtomicBool = AtomicBool::new(false);
+static LEDGER: Ledger = Ledger::new();
 static HAS_WARNED: AtomicBool = AtomicBool::new(false);
 
 fn active_policy() -> RotationPolicy {
@@ -78,7 +77,6 @@ impl Worker {
                 Ok(ControlFlow::Break(())) => return,
                 Err(_) => self.recorder.recover_from_panic(),
             }
-            HAS_UNWRITTEN.store(self.recorder.has_waiting_calls(), Ordering::Relaxed);
         }
     }
 
@@ -103,14 +101,10 @@ impl Worker {
                 Err(mpsc::RecvTimeoutError::Disconnected) => return ControlFlow::Break(()),
             }
         };
+        self.recorder.lose(LEDGER.take_lost());
         match msg {
             WriterMsg::Connection(weak) => self.leases.track(weak),
-            WriterMsg::Event(record) => {
-                if record.is_call() {
-                    HAS_UNWRITTEN.store(true, Ordering::Relaxed);
-                }
-                self.recorder.record(record);
-            }
+            WriterMsg::Event(record) => self.recorder.record(record),
             WriterMsg::Flush(ack) => {
                 self.leases.flush();
                 self.recorder.drain();
@@ -130,7 +124,7 @@ fn spawn_background_writer() -> Option<BackgroundWriter> {
     let (writer, rx, leases) = BackgroundWriter::channels();
     let worker = Worker {
         rx,
-        recorder: Recorder::new(Arc::clone(&LOST_EVENTS)),
+        recorder: Recorder::new(),
         leases,
         pulse: Instant::now() + PULSE,
     };
@@ -166,14 +160,15 @@ pub fn enqueue_mcp_event(event: TelemetryEvent, paths: TelemetryPaths) {
 }
 
 /// Non-blocking enqueue onto the bounded background MCP telemetry thread (`< 1 us` hot path).
-/// Never blocks the caller. A saturated channel counts the event as dropped; the next event this
-/// process records carries the count in [`TelemetryEvent::dropped`]. The writer asks `consent`
-/// again just before it stores the event.
+/// Never blocks the caller, and reads no file. A saturated channel counts the event as dropped; the
+/// next event this process records carries the count in [`TelemetryEvent::dropped`]. The writer asks
+/// `consent` just before it stores the event or takes over the count.
 pub(super) fn enqueue_event(event: TelemetryEvent, paths: TelemetryPaths, consent: Consent) {
     let record = Record {
         event: Box::new(event),
         paths,
         policy: active_policy(),
+        _ticket: Some(LEDGER.open(&consent)),
         consent,
     };
     let unsent = match get_background_writer() {
@@ -183,11 +178,8 @@ pub(super) fn enqueue_event(event: TelemetryEvent, paths: TelemetryPaths, consen
         },
         None => WriterMsg::Event(record),
     };
-    // An event that the user refused is not a loss.
-    if let WriterMsg::Event(record) = unsent
-        && record.consent.is_granted()
-    {
-        LOST_EVENTS.fetch_add(1, Ordering::Relaxed);
+    if let WriterMsg::Event(record) = unsent {
+        LEDGER.refuse(&record.consent);
     }
 }
 
@@ -240,7 +232,7 @@ pub fn flush_background(timeout: Duration) {
 /// thread scheduling can add a little). Losses that no later event carried are written as one gap
 /// marker. When the time ends first, the process exits before the writer can tell the user.
 pub fn close_background(timeout: Duration) {
-    if !send_and_wait(WriterMsg::Close, timeout) && HAS_UNWRITTEN.load(Ordering::Relaxed) {
+    if !send_and_wait(WriterMsg::Close, timeout) && LEDGER.has_unsettled() {
         report_loss_once();
     }
 }
@@ -285,17 +277,14 @@ fn the_writer_goes_on_after_a_panic() -> Result<(), Box<dyn std::error::Error>> 
     let (stored_tx, stored) = mpsc::channel();
     let worker = Worker {
         rx,
-        recorder: Recorder::with_sink(
-            Arc::default(),
-            Box::new(move |record| {
-                let event = &record.event;
-                if event.ws == "panics" {
-                    std::panic::resume_unwind(Box::new("test"));
-                }
-                let _ = stored_tx.send((event.ws.clone(), event.dropped));
-                Outcome::Written
-            }),
-        ),
+        recorder: Recorder::with_sink(Box::new(move |record| {
+            let event = &record.event;
+            if event.ws == "panics" {
+                std::panic::resume_unwind(Box::new("test"));
+            }
+            let _ = stored_tx.send((event.ws.clone(), event.dropped));
+            Outcome::Written
+        })),
         leases,
         pulse: Instant::now() + PULSE,
     };
@@ -312,6 +301,7 @@ fn the_writer_goes_on_after_a_panic() -> Result<(), Box<dyn std::error::Error>> 
             },
             policy: active_policy(),
             consent: Consent::Granted,
+            _ticket: None,
         }))?;
     }
     drop(writer);
@@ -339,6 +329,7 @@ fn quiet_registration_survives_a_full_event_queue_and_departed_servers()
             paths: paths.clone(),
             policy: active_policy(),
             consent: Consent::Granted,
+            _ticket: None,
         }))?;
     }
 

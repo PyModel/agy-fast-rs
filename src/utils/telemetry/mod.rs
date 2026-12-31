@@ -11,6 +11,7 @@ mod config;
 pub mod connections;
 mod diagnostics;
 mod event;
+mod ledger;
 mod recorder;
 pub mod redact;
 mod stats;
