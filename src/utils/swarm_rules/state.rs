@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 
+use super::claims::{
+    forget_exclusion, forget_lost_exclusion, has_rules_block, hides_user_file, release_created_file,
+};
 use super::git::{
     ensure_git_info_exclude_entry_sync, exclude_target, lock_git_exclude, managed_exclude_entry,
     prune_stale_tracked_entries_sync, remove_git_info_exclude_entry_sync,
@@ -117,15 +120,24 @@ fn load_state(path: &Path) -> Result<SwarmRulesStateFile, ()> {
 }
 
 /// The turn of one process to change the state file.
-struct StateTurn {
+pub(super) struct StateTurn {
     lock: SwarmRulesLock,
     path: PathBuf,
 }
 
 impl StateTurn {
+    pub(super) fn start(
+        lock: SwarmRulesLock,
+        cache_dir: &Path,
+    ) -> Result<(Self, SwarmRulesStateFile), ()> {
+        let path = cache_dir.join(SWARM_RULES_STATE_FILENAME);
+        let state = load_state(&path)?;
+        Ok((Self { lock, path }, state))
+    }
+
     /// Fails when someone deleted the cache directory, because another process can then have a turn too,
     /// and this would overwrite what it saved. The next session syncs again.
-    fn save(&self, state: &SwarmRulesStateFile) -> Result<(), ()> {
+    pub(super) fn save(&self, state: &SwarmRulesStateFile) -> Result<(), ()> {
         if !self.lock.is_current() {
             return Err(());
         }
@@ -139,11 +151,8 @@ fn keep_exclusion(cache_dir: &Path, record: &SwarmRulesTrackedEntry) -> Result<(
     // A turn is lost only when someone deletes the cache directory during it.
     const MAX_TURNS: usize = 3;
     for _ in 0..MAX_TURNS {
-        let turn = StateTurn {
-            lock: acquire_swarm_rules_lock(cache_dir).ok_or(())?,
-            path: cache_dir.join(SWARM_RULES_STATE_FILENAME),
-        };
-        let mut state = load_state(&turn.path)?;
+        let lock = acquire_swarm_rules_lock(cache_dir).ok_or(())?;
+        let (turn, mut state) = StateTurn::start(lock, cache_dir)?;
         let is_same = |entry: &SwarmRulesTrackedEntry| {
             entry.exclude_path == record.exclude_path && entry.exclude_entry == record.exclude_entry
         };
@@ -183,7 +192,10 @@ fn save_state(path: &Path, state: &SwarmRulesStateFile) -> Result<(), ()> {
     write_file_atomically_sync(path, &payload).map_err(|_| ())
 }
 
-fn changed_exclusion(record: &SwarmRulesTrackedEntry, target: Option<&ExcludeEntryResult>) -> bool {
+pub(super) fn changed_exclusion(
+    record: &SwarmRulesTrackedEntry,
+    target: Option<&ExcludeEntryResult>,
+) -> bool {
     let (Some(path), Some(item), Some(target)) = (
         record.exclude_path.as_deref(),
         record.exclude_entry.as_deref(),
@@ -277,29 +289,18 @@ pub(super) fn commit_swarm_rules_sync(
     git_target: Option<&(PathBuf, String)>,
     still_enabled: impl FnOnce() -> bool,
 ) -> Result<CommitOutcome, ()> {
-    let turn = StateTurn {
-        lock,
-        path: cache_dir.join(SWARM_RULES_STATE_FILENAME),
-    };
-    let mut state = load_state(&turn.path)?;
-    if previous.is_none() {
-        // The file that an earlier session created is gone. The next one there can be the file of
-        // an editor, and a cleanup must not delete it when this sync has to be taken back.
-        // It is saved at once, because this sync can also end without a change.
-        let key = path_compare_key(&gemini_path.to_string_lossy());
-        let mut has_old_claim = false;
-        for record in &mut state.entries {
-            if record.created_file && path_compare_key(&record.file_path) == key {
-                record.created_file = false;
-                has_old_claim = true;
-            }
-        }
-        if has_old_claim {
-            turn.save(&state)?;
-        }
+    let (turn, mut state) = StateTurn::start(lock, cache_dir)?;
+    let has_block = previous.is_some_and(has_rules_block);
+    if !has_block {
+        release_created_file(&turn, &mut state, gemini_path)?;
     }
-    let state = state;
     let target = git_target.map(|(dir, rel)| exclude_target(dir, rel));
+    let mut is_stale = false;
+    if previous.is_some()
+        && let Some(target) = &target
+    {
+        is_stale = forget_lost_exclusion(&mut state, target);
+    }
     let exclude = target
         .as_ref()
         .filter(|target| previous.is_none() || managed_exclude_entry(target));
@@ -315,7 +316,7 @@ pub(super) fn commit_swarm_rules_sync(
         exclude_entry: exclude.map(|e| e.entry.clone()),
         updated_at: format!("{:.3}", Timestamp::now()),
     };
-    let next = register(&state, entry, target.as_ref(), upserted.changed);
+    let mut next = register(&state, entry, target.as_ref(), upserted.changed);
     // Never evict the last cleanup record for a live workspace or a deferred exclusion.
     if next.entries.len() > SWARM_RULES_MAX_TRACKED {
         return Err(());
@@ -325,13 +326,28 @@ pub(super) fn commit_swarm_rules_sync(
     let repo_guard = exclude
         .map(|e| lock_git_exclude(&e.exclude_path).ok_or(()))
         .transpose()?;
+    // The exclusion was for the file that agy-fast created, and the user has made another one since.
+    // A failure ends the sync before it adds the block, so that the next session tries again. When
+    // another worktree needs the line, it stays, and later sessions find the block and keep it.
+    if previous.is_some()
+        && !has_block
+        && let Some(target) = exclude
+        && hides_user_file(target, gemini_path)
+    {
+        if !remove_git_info_exclude_entry_sync(target) {
+            return Err(());
+        }
+        forget_exclusion(&mut next, target);
+        forget_exclusion(&mut state, target);
+    }
+    let (state, next) = (state, next);
     // Register before publishing either change, so cleanup can find it after interruption.
-    if next != state {
+    if is_stale || next != state {
         turn.save(&next)?;
     }
-    let rollback_registration = || {
-        if next != state {
-            let _ = turn.save(&state);
+    let rollback_registration = |state: &SwarmRulesStateFile| {
+        if next != *state {
+            let _ = turn.save(state);
         }
     };
     let mut added = None;
@@ -339,7 +355,7 @@ pub(super) fn commit_swarm_rules_sync(
         && let Some((dir, rel)) = git_target
     {
         let Some(result) = ensure_git_info_exclude_entry_sync(dir, rel) else {
-            rollback_registration();
+            rollback_registration(&state);
             return Err(());
         };
         if result.added {
@@ -354,9 +370,18 @@ pub(super) fn commit_swarm_rules_sync(
     {
         // An editor can publish without taking the repository lock. Keep only the
         // exclusion if the winning block uses it or the rollback needs a retry.
-        let managed = added.is_some() && has_managed_publication(gemini_path);
-        if let Some(added) = &added
-            && (managed || !remove_git_info_exclude_entry_sync(added))
+        let is_managed = has_managed_publication(gemini_path);
+        let managed = added.is_some() && is_managed;
+        // The exclusion of an earlier session was for the file that is gone.
+        let leftover = target.as_ref().filter(|target| {
+            previous.is_none()
+                && added.is_none()
+                && !is_managed
+                && hides_user_file(target, gemini_path)
+        });
+        let unneeded = added.as_ref().or(leftover);
+        if let Some(line) = unneeded
+            && (managed || !remove_git_info_exclude_entry_sync(line))
         {
             // Reuse the slot reserved by register, even when the list is full.
             let mut pending = next;
@@ -373,7 +398,11 @@ pub(super) fn commit_swarm_rules_sync(
                 return Err(());
             }
         } else {
-            rollback_registration();
+            let mut state = state;
+            if let Some(line) = unneeded {
+                forget_exclusion(&mut state, line);
+            }
+            rollback_registration(&state);
         }
         return if disabled {
             Ok(CommitOutcome::Disabled)
@@ -688,6 +717,71 @@ mod tests {
         assert!(fourth.is_err());
         assert_eq!(created()?, [false]);
         drop(busy);
+        Ok(())
+    }
+
+    /// The same, with the exclusion that the first session left. The next sync writes nothing,
+    /// because of the editor or because the user turns the rules off.
+    #[test]
+    fn swarm_rules_rollback_shows_the_file_that_replaced_a_created_one() -> std::io::Result<()> {
+        // `is_line_lost`: something removed the line too, so the sync adds it and rolls it back.
+        for (is_early, is_enabled, is_line_lost) in [
+            (false, true, false),
+            (false, false, false),
+            (true, false, false),
+            (false, true, true),
+            (false, false, true),
+        ] {
+            let tmp = tempfile::tempdir()?;
+            let root = fs::canonicalize(tmp.path())?;
+            let cache = root.join("cache");
+            let git = root.join(".git");
+            fs::create_dir(&git)?;
+            fs::write(git.join("HEAD"), "ref: refs/heads/main\n")?;
+            let path = root.join("GEMINI.md");
+            let exclude = git.join("info/exclude");
+            let target = (git, "GEMINI.md".to_owned());
+            let rules = UpsertMarkedResult {
+                changed: true,
+                content: "rules\n".to_owned(),
+            };
+            let sync = |previous, still_enabled: &dyn Fn() -> bool| {
+                let lock = acquire_swarm_rules_lock(&cache).ok_or(())?;
+                let target = Some(&target);
+                commit_swarm_rules_sync(
+                    lock,
+                    &cache,
+                    &path,
+                    previous,
+                    &rules,
+                    target,
+                    still_enabled,
+                )
+            };
+            assert!(sync(None, &|| true).is_ok());
+            assert!(fs::read_to_string(&exclude)?.contains("/GEMINI.md"));
+            fs::remove_file(&path)?;
+            if is_line_lost {
+                fs::remove_file(&exclude)?;
+            }
+            if is_early {
+                fs::write(&path, "editor")?;
+            }
+            let _ = sync(is_early.then_some("editor"), &|| {
+                fs::write(&path, "editor").is_ok() && is_enabled
+            });
+            let case = format!("early {is_early}, enabled {is_enabled}, lost {is_line_lost}");
+            assert_eq!(fs::read_to_string(&path)?, "editor", "{case}");
+            assert!(
+                !fs::read_to_string(&exclude)?.contains("/GEMINI.md"),
+                "{case}"
+            );
+            let state = load_state(&cache.join(SWARM_RULES_STATE_FILENAME))
+                .map_err(|()| std::io::Error::other("unreadable state"))?;
+            assert_eq!(state.entries.len(), 1, "{case}");
+            assert_eq!(state.entries[0].exclude_entry, None, "{case}");
+            assert!(!state.entries[0].created_file, "{case}");
+        }
         Ok(())
     }
 

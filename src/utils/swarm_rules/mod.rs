@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod claims;
 mod git;
 mod state;
+use claims::{forget_created_file, has_rules_block, release_replaced_file};
 pub use git::ensure_git_info_exclude_entry;
 pub(crate) use git::{
     GitExcludeLockError, has_live_worktree_using_exclude_entry, is_safe_git_exclude_path,
@@ -734,37 +736,19 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
         tokio::task::spawn_blocking(move || read_existing_gemini_sync(&gemini_for_read))
             .await
             .unwrap_or(ReadExistingGeminiOutcome::Error);
-    let existing_text = match read_outcome {
-        ReadExistingGeminiOutcome::Missing => None,
-        ReadExistingGeminiOutcome::Loaded(text) => Some(text),
+    let (existing_text, skipped) = match read_outcome {
+        ReadExistingGeminiOutcome::Missing => (None, None),
+        ReadExistingGeminiOutcome::Loaded(text) => (Some(text), None),
         ReadExistingGeminiOutcome::SkippedSymlink => {
-            return SwarmRulesSyncResult {
-                status: SwarmRulesSyncStatus::SkippedSymlink,
-                file_path: Some(gemini_path),
-                exclude_updated: false,
-            };
+            (None, Some(SwarmRulesSyncStatus::SkippedSymlink))
         }
         ReadExistingGeminiOutcome::SkippedSizeCap => {
-            return SwarmRulesSyncResult {
-                status: SwarmRulesSyncStatus::SkippedSizeCap,
-                file_path: Some(gemini_path),
-                exclude_updated: false,
-            };
+            (None, Some(SwarmRulesSyncStatus::SkippedSizeCap))
         }
         ReadExistingGeminiOutcome::SkippedBinary => {
-            return SwarmRulesSyncResult {
-                status: SwarmRulesSyncStatus::SkippedBinary,
-                file_path: Some(gemini_path),
-                exclude_updated: false,
-            };
+            (None, Some(SwarmRulesSyncStatus::SkippedBinary))
         }
-        ReadExistingGeminiOutcome::Error => {
-            return SwarmRulesSyncResult {
-                status: SwarmRulesSyncStatus::Error,
-                file_path: Some(gemini_path),
-                exclude_updated: false,
-            };
-        }
+        ReadExistingGeminiOutcome::Error => return failure(),
     };
 
     let cli_cmd = resolve_swarm_cli_command(&options.plugin_dir, env);
@@ -776,9 +760,19 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
         SWARM_RULES_END_MARKER,
     );
 
-    if (upserted.content.len() as u64) > ANTIGRAVITY_RULE_CAP_BYTES {
+    let is_too_large = (upserted.content.len() as u64) > ANTIGRAVITY_RULE_CAP_BYTES;
+    if let Some(status) =
+        skipped.or_else(|| is_too_large.then_some(SwarmRulesSyncStatus::SkippedSizeCap))
+    {
+        let target = gemini_path.clone();
+        let exclude_target = exclude_target.filter(|_| is_writable_dir(&canon_ws));
+        // When this fails, the next session finds the same file and tries again.
+        let _ = tokio::task::spawn_blocking(move || {
+            release_replaced_file(guard, &cache_dir, &target, exclude_target.as_ref())
+        })
+        .await;
         return SwarmRulesSyncResult {
-            status: SwarmRulesSyncStatus::SkippedSizeCap,
+            status,
             file_path: Some(gemini_path),
             exclude_updated: false,
         };
@@ -786,6 +780,14 @@ pub async fn sync_workspace_swarm_rules(options: &SwarmRulesSyncOptions) -> Swar
 
     // A sandbox reports each refused write as a fault of the run, so do not try one.
     if upserted.changed && !is_writable_dir(&canon_ws) {
+        if !existing_text.as_deref().is_some_and(has_rules_block) {
+            let target = gemini_path.clone();
+            // When this fails, the next session that finds no block tries again.
+            let _ = tokio::task::spawn_blocking(move || {
+                forget_created_file(guard, &cache_dir, &target)
+            })
+            .await;
+        }
         return SwarmRulesSyncResult {
             status: SwarmRulesSyncStatus::SkippedReadOnly,
             file_path: Some(gemini_path),

@@ -133,3 +133,35 @@ fn a_killed_install_does_not_hold_the_lock() -> TestResult {
     );
     Ok(())
 }
+
+/// The main plugin is a link to the plugin of a profile, and `agy` writes through it.
+#[test]
+fn a_profile_that_the_main_plugin_links_to_keeps_its_files() -> TestResult {
+    let install = Install::new()?;
+    let main = install.plugin();
+    let gemini = install.tmp.path().join("profile");
+    let profile = gemini.join("config/plugins/agy-fast");
+    fs::create_dir_all(gemini.join("config/plugins"))?;
+    fs::rename(&main, &profile)?;
+    std::os::unix::fs::symlink(&profile, &main)?;
+    let body = format!(
+        "[ \"$2\" = install ] && {{ /bin/cp -R \"$3/.\" '{}'; exit; }}\n{}",
+        main.display(),
+        plugin_list(true)
+    );
+    stub_agy(&install, &body)?;
+    let out = install
+        .command(&["install"])
+        .env("GEMINI_HOME", &gemini)
+        .output()?;
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("(via agy plugin install)"), "{said}");
+    assert!(fs::symlink_metadata(&main)?.is_symlink());
+    assert!(
+        fs::symlink_metadata(&profile)?.is_dir(),
+        "the profile lost its files"
+    );
+    assert!(binary(&main).is_file());
+    Ok(())
+}

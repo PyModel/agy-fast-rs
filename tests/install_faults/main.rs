@@ -28,9 +28,11 @@ struct Install {
 impl Install {
     /// An empty home directory.
     fn empty() -> std::io::Result<Self> {
-        let this = Self {
-            tmp: tempfile::tempdir()?,
-        };
+        Self::at(tempfile::tempdir()?)
+    }
+
+    fn at(tmp: tempfile::TempDir) -> std::io::Result<Self> {
+        let this = Self { tmp };
         for dir in ["home", "path", "work", "temp"] {
             fs::create_dir_all(this.tmp.path().join(dir))?;
         }
@@ -696,6 +698,43 @@ fn a_disabled_server_is_not_healthy_and_a_disabled_tool_is_named() -> TestResult
         let report = doctor()?;
         assert_eq!(report["ok"], true, "{report}");
         assert_eq!(report["warnings"], serde_json::json!([]));
+    }
+    Ok(())
+}
+
+/// macOS shows each directory of the data volume a second time below `/System/Volumes/Data`.
+#[cfg(unix)]
+#[cfg(target_os = "macos")]
+#[test]
+fn a_second_path_of_the_main_home_is_not_a_profile() -> TestResult {
+    use std::os::unix::fs::MetadataExt;
+
+    // `TMPDIR` can be on another volume, and only the data volume has a second path.
+    let install = Install::at(tempfile::tempdir_in("/private/tmp")?)?;
+    let second = |path: &Path| -> Result<PathBuf, Box<dyn std::error::Error>> {
+        Ok(Path::new("/System/Volumes/Data").join(path.strip_prefix("/")?))
+    };
+    let gemini = install.home().join(".gemini");
+    fs::create_dir_all(gemini.join("config"))?;
+    let alias = second(&gemini)?;
+    assert_eq!(fs::metadata(&alias)?.ino(), fs::metadata(&gemini)?.ino());
+    // This profile has its own root, and only its `config` leads to the main home.
+    let linked = install.tmp.path().join("linked");
+    fs::create_dir(&linked)?;
+    std::os::unix::fs::symlink(second(&gemini.join("config"))?, linked.join("config"))?;
+    for profile in [alias, linked] {
+        for run in ["install", "reinstall"] {
+            let out = install
+                .command(&["install"])
+                .env("GEMINI_HOME", &profile)
+                .output()?;
+            let (at, said) = (profile.display(), text(&out));
+            assert!(out.status.success(), "{run} {at}: {said}");
+            assert!(!said.contains("T3 Code / ACP"), "{run} {at}: {said}");
+            let plugin = install.plugin();
+            assert!(fs::symlink_metadata(&plugin)?.is_dir(), "{run} {at}");
+            assert!(binary(&plugin).is_file(), "{run} {at}");
+        }
     }
     Ok(())
 }

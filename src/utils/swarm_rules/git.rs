@@ -247,26 +247,31 @@ pub(super) fn exclude_target(common_dir: &Path, rel: &str) -> ExcludeEntryResult
 
 /// Recover a missing registration without adding an exclusion for a user's own file.
 pub(super) fn managed_exclude_entry(target: &ExcludeEntryResult) -> bool {
-    if !is_safe_git_exclude_path(&target.exclude_path) {
-        return false;
+    find_managed_exclude_entry(target) == Some(true)
+}
+
+/// Whether the managed lines have the entry. `None` when the exclude file cannot be read.
+pub(super) fn find_managed_exclude_entry(target: &ExcludeEntryResult) -> Option<bool> {
+    let git_dir = target.exclude_path.parent().and_then(Path::parent)?;
+    if is_missing_path(&target.exclude_path.to_string_lossy()) && is_valid_git_head(git_dir) {
+        return Some(false);
     }
-    let Ok(raw) = read_regular_file_nofollow_bounded(
+    if !is_safe_git_exclude_path(&target.exclude_path) {
+        return None;
+    }
+    let raw = read_regular_file_nofollow_bounded(
         &target.exclude_path,
         SWARM_RULES_TARGET_MAX_BYTES,
         false,
-    ) else {
-        return false;
-    };
-    let Ok(text) = std::str::from_utf8(&raw) else {
-        return false;
-    };
-    find_marked_span(text, SWARM_RULES_EXCLUDE_START, SWARM_RULES_EXCLUDE_END).is_some_and(
-        |(start, end)| {
-            text[start..end]
-                .lines()
-                .any(|line| line.trim() == target.entry)
-        },
     )
+    .ok()?;
+    let text = std::str::from_utf8(&raw).ok()?;
+    let span = find_marked_span(text, SWARM_RULES_EXCLUDE_START, SWARM_RULES_EXCLUDE_END);
+    Some(span.is_some_and(|(start, end)| {
+        text[start..end]
+            .lines()
+            .any(|line| line.trim() == target.entry)
+    }))
 }
 
 pub(super) fn ensure_git_info_exclude_entry_sync(
@@ -501,6 +506,32 @@ fn main_worktree_of(git_common_dir: &Path) -> MainWorktree {
 }
 
 pub(crate) fn has_live_worktree_using_exclude_entry(exclude_path: &Path, entry: &str) -> bool {
+    has_worktree_file(exclude_path, entry, |_, file| {
+        path_present_or_unreadable(file)
+    })
+}
+
+/// Whether the exclusion can still cover a file in another worktree than the one of `own_file`.
+/// A worktree on a volume that is away counts, because its file comes back with the volume.
+pub(super) fn has_other_worktree_using_exclude_entry(
+    target: &ExcludeEntryResult,
+    own_file: &Path,
+) -> bool {
+    let own = path_compare_key(&own_file.to_string_lossy());
+    has_worktree_file(&target.exclude_path, &target.entry, |root, file| {
+        path_compare_key(&file.to_string_lossy()) != own
+            && (path_present_or_unreadable(file)
+                || (!path_present_or_unreadable(root) && !is_deleted_dir(root)))
+    })
+}
+
+/// Whether `needs_entry` is true for the root of a worktree and the path of `entry` in it.
+/// Anything unclear counts as a need.
+fn has_worktree_file(
+    exclude_path: &Path,
+    entry: &str,
+    needs_entry: impl Fn(&Path, &Path) -> bool,
+) -> bool {
     const MAX_WORKTREE_SCAN: usize = 256;
     let Some(info_dir) = exclude_path.parent() else {
         return false;
@@ -523,8 +554,9 @@ pub(crate) fn has_live_worktree_using_exclude_entry(exclude_path: &Path, entry: 
     {
         return true;
     }
+    let is_used = |root: &Path| needs_entry(root, &root.join(rel));
     match main_worktree_of(git_common_dir) {
-        MainWorktree::At(main_root) if path_present_or_unreadable(&main_root.join(rel)) => {
+        MainWorktree::At(main_root) if is_used(&main_root) => {
             return true;
         }
         // Nothing says where the main worktree is, so the line may still cover a file in it.
@@ -568,7 +600,7 @@ pub(crate) fn has_live_worktree_using_exclude_entry(exclude_path: &Path, entry: 
         let Some(wt_root) = gitdir_path.parent() else {
             return true;
         };
-        if path_present_or_unreadable(&wt_root.join(rel)) {
+        if is_used(wt_root) {
             return true;
         }
     }
@@ -591,15 +623,18 @@ fn workspace_on_disk(entry: &SwarmRulesTrackedEntry) -> Workspace {
     if !(is_missing_path(&entry.workspace_dir) && is_missing_path(&entry.file_path)) {
         return Workspace::Present;
     }
-    let parent_holds_something = Path::new(&entry.workspace_dir)
-        .parent()
-        .and_then(|parent| std::fs::read_dir(parent).ok())
-        .is_some_and(|mut listing| matches!(listing.next(), Some(Ok(_))));
-    if parent_holds_something {
+    if is_deleted_dir(Path::new(&entry.workspace_dir)) {
         Workspace::Deleted
     } else {
         Workspace::Unreachable
     }
+}
+
+/// Whether the missing `dir` was deleted: its parent still holds something else.
+fn is_deleted_dir(dir: &Path) -> bool {
+    dir.parent()
+        .and_then(|parent| std::fs::read_dir(parent).ok())
+        .is_some_and(|mut listing| matches!(listing.next(), Some(Ok(_))))
 }
 
 /// Drops the tracked entries that have nothing left to clean, and removes any managed
