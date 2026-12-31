@@ -18,7 +18,7 @@ pub(crate) use git::{
 use git::{TrackedState, is_git_tracked_file, resolve_git_repo_info};
 use state::acquire_swarm_rules_lock;
 use state::{CommitOutcome, commit_swarm_rules_sync};
-pub(crate) use state::{SwarmRulesLockError, try_acquire_swarm_rules_lock};
+pub(crate) use state::{SwarmRulesLock, SwarmRulesLockError, try_acquire_swarm_rules_lock};
 
 use crate::utils::fs_utils::{
     create_strict_dir_0700, detect_utf16_bom, normalize_lexical,

@@ -17,7 +17,7 @@ use super::{
     SwarmRulesStateFile, SwarmRulesTrackedEntry, UpsertMarkedResult, path_compare_key,
     read_existing_gemini_sync, strip_marked_block,
 };
-use crate::phase2::updater::{UpdateLockGuard, acquire_lock};
+use crate::phase2::updater::{UpdateLockGuard, acquire_lock, lock_dir};
 use crate::utils::fs_utils::read_regular_file_nofollow_bounded;
 
 /// Why [`try_acquire_swarm_rules_lock`] did not take the lock of a cache home.
@@ -29,9 +29,47 @@ pub(crate) enum SwarmRulesLockError {
     Unusable(String),
 }
 
+/// The lock of a cache home.
+///
+/// It is on the lock file and, where the system can do that, on the directory. Another session then
+/// stays out when someone deletes only the lock file, while the state file still has the entries of
+/// this session.
+pub(crate) struct SwarmRulesLock {
+    file: UpdateLockGuard,
+    dir: Option<UpdateLockGuard>,
+    cache_dir: PathBuf,
+}
+
+impl SwarmRulesLock {
+    fn try_new(cache_dir: &Path, lock_path: &Path) -> Result<Option<Self>, String> {
+        let Some(file) = acquire_lock(lock_path)? else {
+            return Ok(None);
+        };
+        let dir = match lock_dir(cache_dir) {
+            Ok(None) => return Ok(None),
+            Ok(dir) => dir,
+            // The lock file is then the only protection.
+            Err(_) => None,
+        };
+        Ok(Some(Self {
+            file,
+            dir,
+            cache_dir: cache_dir.to_path_buf(),
+        }))
+    }
+
+    /// Whether no other session can have the lock of this cache home by now.
+    pub(crate) fn is_current(&self) -> bool {
+        self.dir.as_ref().map_or_else(
+            || self.file.is_current(),
+            |dir| dir.is_lock_of_dir(&self.cache_dir),
+        )
+    }
+}
+
 pub(crate) fn try_acquire_swarm_rules_lock(
     cache_dir: &Path,
-) -> Result<UpdateLockGuard, SwarmRulesLockError> {
+) -> Result<SwarmRulesLock, SwarmRulesLockError> {
     // Windows may already have spent 180 ms retrying a sharing violation inside acquire_lock.
     // Count that time toward the hook's wait budget too.
     const WAIT: Duration = Duration::from_millis(1500);
@@ -39,8 +77,10 @@ pub(crate) fn try_acquire_swarm_rules_lock(
     let lock_path = cache_dir.join("swarm-rules-state.lock");
     let deadline = Instant::now() + WAIT;
     loop {
-        if let Some(guard) = acquire_lock(&lock_path).map_err(SwarmRulesLockError::Unusable)? {
-            return Ok(guard);
+        if let Some(lock) =
+            SwarmRulesLock::try_new(cache_dir, &lock_path).map_err(SwarmRulesLockError::Unusable)?
+        {
+            return Ok(lock);
         }
         let Some(left) = deadline.checked_duration_since(Instant::now()) else {
             return Err(SwarmRulesLockError::Busy(lock_path));
@@ -52,7 +92,7 @@ pub(crate) fn try_acquire_swarm_rules_lock(
     }
 }
 
-pub(crate) fn acquire_swarm_rules_lock(cache_dir: &Path) -> Option<UpdateLockGuard> {
+pub(crate) fn acquire_swarm_rules_lock(cache_dir: &Path) -> Option<SwarmRulesLock> {
     try_acquire_swarm_rules_lock(cache_dir).ok()
 }
 
@@ -78,12 +118,12 @@ fn load_state(path: &Path) -> Result<SwarmRulesStateFile, ()> {
 
 /// The turn of one process to change the state file.
 struct StateTurn {
-    lock: UpdateLockGuard,
+    lock: SwarmRulesLock,
     path: PathBuf,
 }
 
 impl StateTurn {
-    /// Fails when someone deleted the lock file, because another process can then have a turn too,
+    /// Fails when someone deleted the cache directory, because another process can then have a turn too,
     /// and this would overwrite what it saved. The next session syncs again.
     fn save(&self, state: &SwarmRulesStateFile) -> Result<(), ()> {
         if !self.lock.is_current() {
@@ -96,7 +136,7 @@ impl StateTurn {
 /// Adds `record`, an exclusion that is still to remove, to the state of a new turn. The turn that
 /// made the exclusion is lost, and without the record no cleanup would find it.
 fn keep_exclusion(cache_dir: &Path, record: &SwarmRulesTrackedEntry) -> Result<(), ()> {
-    // A turn is lost only when someone deletes the lock file during it.
+    // A turn is lost only when someone deletes the cache directory during it.
     const MAX_TURNS: usize = 3;
     for _ in 0..MAX_TURNS {
         let turn = StateTurn {
@@ -229,7 +269,7 @@ pub(super) enum CommitOutcome {
 }
 
 pub(super) fn commit_swarm_rules_sync(
-    lock: UpdateLockGuard,
+    lock: SwarmRulesLock,
     cache_dir: &Path,
     gemini_path: &Path,
     previous: Option<&str>,
@@ -535,6 +575,48 @@ mod tests {
         assert!(entries[0].is_exclude_only());
         assert_eq!(entries[0].exclude_entry.as_deref(), Some("/GEMINI.md"));
         assert!(entries[1].file_path.ends_with("other/GEMINI.md"));
+        Ok(())
+    }
+
+    /// Someone deletes only the lock file during a sync, and an editor writes the managed block.
+    #[cfg(unix)]
+    #[test]
+    fn swarm_rules_deleted_lock_file_lets_no_other_session_in() -> std::io::Result<()> {
+        use crate::utils::swarm_rules::render_workspace_swarm_rules_block;
+
+        let tmp = tempfile::tempdir()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let cache = root.join("cache");
+        let git = root.join(".git");
+        fs::create_dir(&git)?;
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n")?;
+        let rules = UpsertMarkedResult {
+            changed: true,
+            content: render_workspace_swarm_rules_block("main-cli"),
+        };
+        let path = root.join("GEMINI.md");
+        let lock = acquire_swarm_rules_lock(&cache)
+            .ok_or_else(|| std::io::Error::other("missing lock"))?;
+        let mut edit = Ok(());
+        let mut second = None;
+        let target = (git, "GEMINI.md".to_owned());
+        let result =
+            commit_swarm_rules_sync(lock, &cache, &path, None, &rules, Some(&target), || {
+                edit = fs::write(&path, render_workspace_swarm_rules_block("editor-cli"))
+                    .and_then(|()| fs::remove_file(cache.join("swarm-rules-state.lock")));
+                second = Some(try_acquire_swarm_rules_lock(&cache));
+                true
+            });
+        edit?;
+        assert!(matches!(second, Some(Err(SwarmRulesLockError::Busy(_)))));
+        assert!(result.is_err());
+        let entries = load_state(&cache.join(SWARM_RULES_STATE_FILENAME))
+            .map_err(|()| std::io::Error::other("unreadable state"))?
+            .entries;
+        // A cleanup deletes a file that an entry claims.
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].is_exclude_only());
+        assert!(acquire_swarm_rules_lock(&cache).is_some(), "released");
         Ok(())
     }
 
