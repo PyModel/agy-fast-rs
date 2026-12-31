@@ -99,7 +99,7 @@ impl UpdateLockGuard {
         fs::metadata(dir).is_ok_and(|named| self.is_file_of(&named))
     }
 
-    /// Windows has no such lock, see [`lock_plugins_dir`].
+    /// Windows has no such lock, see [`lock_dir`].
     #[cfg(not(unix))]
     #[expect(
         clippy::unused_self,
@@ -277,12 +277,12 @@ fn acquire_lock_with_dir(
     failure.map_or(Ok(None), Err)
 }
 
-/// Locks the directory that contains the plugin directory. `Ok(None)` means that another process
-/// holds that lock.
+/// Locks the directory `dir` itself. `Ok(None)` means that another process holds that lock.
 ///
-/// The lock files are in the cache directory, which a user can delete during an install. This
-/// second lock is on a directory that cannot go away without the plugin itself. It also makes two
-/// plugins in the same directory wait for each other, which a short operation can afford.
+/// A user can delete a lock file while a process holds it. This second lock is on the directory of
+/// what the lock file protects, so it lasts as long as that does. An install locks the directory
+/// that contains the plugin. Two plugins in the same directory then wait for each other, which a
+/// short operation can afford. The Swarm rules lock the cache directory with their state.
 ///
 /// # Errors
 ///
@@ -290,7 +290,7 @@ fn acquire_lock_with_dir(
 /// this one, or when its file system has no such locks. The lock files are then the only
 /// protection. That is always so on Windows, which does not delete a held lock file.
 #[cfg(unix)]
-pub(crate) fn lock_plugins_dir(dir: &Path) -> io::Result<Option<UpdateLockGuard>> {
+pub(crate) fn lock_dir(dir: &Path) -> io::Result<Option<UpdateLockGuard>> {
     use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
     use rustix::io::Errno;
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
@@ -311,7 +311,7 @@ pub(crate) fn lock_plugins_dir(dir: &Path) -> io::Result<Option<UpdateLockGuard>
 }
 
 #[cfg(not(unix))]
-pub(crate) fn lock_plugins_dir(_: &Path) -> io::Result<Option<UpdateLockGuard>> {
+pub(crate) fn lock_dir(_: &Path) -> io::Result<Option<UpdateLockGuard>> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
@@ -351,7 +351,7 @@ pub fn run_plugin_update(opts: &UpdateRunOptions<'_>) -> UpdateRunResult {
     }
     let locks = acquire_lock_for_paths(&paths, &paths.lock_file).map(|file_lock| {
         let file_lock = file_lock?;
-        match plugins_dir_of(&plugin_dir).map(|dir| lock_plugins_dir(&dir)) {
+        match plugins_dir_of(&paths, &plugin_dir).map(|dir| lock_dir(&dir)) {
             Some(Ok(dir_lock)) => Some((Some(dir_lock?), file_lock)),
             Some(Err(_)) | None => Some((None, file_lock)),
         }

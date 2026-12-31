@@ -26,8 +26,7 @@ mod types;
 
 pub use apply::run_plugin_update;
 pub(crate) use apply::{
-    PROMPT_HOLD, SKIPPED_BY_USER, UpdateLockGuard, acquire_lock, acquire_lock_for_paths,
-    lock_plugins_dir,
+    PROMPT_HOLD, SKIPPED_BY_USER, UpdateLockGuard, acquire_lock, acquire_lock_for_paths, lock_dir,
 };
 pub use checksum::{
     compare_semver, detect_tag_hijack, normalize_commit_sha, parse_archive_checksums, parse_semver,
@@ -126,16 +125,26 @@ pub(crate) fn get_updater_paths(env: &EnvMap, plugin_dir: Option<&Path>) -> Upda
     updater_paths(env, plugin, real)
 }
 
-/// The directory that contains the files of the plugin at `plugin_dir`, also when that is a link.
-pub(crate) fn plugins_dir_of(plugin_dir: &Path) -> Option<PathBuf> {
-    canonicalize_existing_path(plugin_dir)
-        .parent()
-        .map(Path::to_path_buf)
+/// The directory to lock for the files of the plugin at `plugin_dir`, also when that is a link.
+///
+/// `None` when it is the cache directory of any home. Nobody can delete that one and keep the
+/// plugin. The Swarm rules also lock it, so an install that cleans them would wait for itself.
+pub(crate) fn plugins_dir_of(paths: &UpdaterPaths, plugin_dir: &Path) -> Option<PathBuf> {
+    let files = canonicalize_existing_path(plugin_dir);
+    other_than_cache_dir(paths, files.parent()?)
 }
 
-/// The directory that contains the directory entry `plugin_dir`, which can be a link.
-pub(crate) fn entry_plugins_dir_of(plugin_dir: &Path) -> Option<PathBuf> {
-    plugin_dir.parent().map(canonicalize_existing_path)
+/// The same for the directory entry `plugin_dir`, which can be a link.
+pub(crate) fn entry_plugins_dir_of(paths: &UpdaterPaths, plugin_dir: &Path) -> Option<PathBuf> {
+    other_than_cache_dir(paths, &canonicalize_existing_path(plugin_dir.parent()?))
+}
+
+fn other_than_cache_dir(paths: &UpdaterPaths, dir: &Path) -> Option<PathBuf> {
+    // `AGY_FAST_CACHE_DIR` can have any name. Without it, every home has its cache here, also that
+    // of `GEMINI_HOME` or of another profile, and neither of the two directories can be a link.
+    let is_cache_dir = dir.ends_with("cache/agy-fast")
+        || to_compare_path(dir) == to_compare_path(&canonicalize_existing_path(&paths.cache_dir));
+    (!is_cache_dir).then(|| dir.to_path_buf())
 }
 
 /// The lock of the directory entry `plugin_dir`, for operations that replace the entry.

@@ -58,16 +58,21 @@ fn lock_targets(dst: &Path, operation: Operation) -> Vec<LockTarget> {
     if !config::get_home_dir().is_absolute() {
         return Vec::new();
     }
-    let env = updater::current_env();
-    vec![
+    Vec::from(lock_targets_in(&updater::current_env(), dst, operation))
+}
+
+fn lock_targets_in(env: &updater::EnvMap, dst: &Path, operation: Operation) -> [LockTarget; 2] {
+    let files = updater::get_updater_paths(env, Some(dst));
+    let entry = updater::entry_updater_paths(env, dst);
+    [
         LockTarget {
-            paths: updater::get_updater_paths(&env, Some(dst)),
-            plugins_dir: updater::plugins_dir_of(dst),
+            plugins_dir: updater::plugins_dir_of(&files, dst),
+            paths: files,
             creates_plugins_dir: false,
         },
         LockTarget {
-            paths: updater::entry_updater_paths(&env, dst),
-            plugins_dir: updater::entry_plugins_dir_of(dst),
+            plugins_dir: updater::entry_plugins_dir_of(&entry, dst),
+            paths: entry,
             creates_plugins_dir: operation == Operation::Install,
         },
     ]
@@ -152,7 +157,7 @@ fn try_locks(
         if new.holds_dir(dir) || held.is_some_and(|lock| lock.holds_dir(dir)) {
             continue;
         }
-        match updater::lock_plugins_dir(dir) {
+        match updater::lock_dir(dir) {
             Ok(Some(guard)) => new.held.push((dir.clone(), guard)),
             Ok(None) => return Ok(Err(dir.clone())),
             // The lock file is then the only protection.
@@ -264,18 +269,34 @@ pub(super) mod tests {
 
     #[cfg(unix)]
     fn targets_in(env: &updater::EnvMap, dst: &Path) -> [LockTarget; 2] {
-        [
-            LockTarget {
-                paths: updater::get_updater_paths(env, Some(dst)),
-                plugins_dir: updater::plugins_dir_of(dst),
-                creates_plugins_dir: false,
-            },
-            LockTarget {
-                paths: updater::entry_updater_paths(env, dst),
-                plugins_dir: updater::entry_plugins_dir_of(dst),
-                creates_plugins_dir: true,
-            },
-        ]
+        lock_targets_in(env, dst, Operation::Install)
+    }
+
+    /// An install that also cleans the Swarm rules must not wait for itself.
+    #[test]
+    fn a_plugin_in_the_cache_directory_leaves_the_swarm_lock_free() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let mut env = updater::EnvMap::new();
+        let home = root.join("home").to_string_lossy().into_owned();
+        env.insert("HOME".into(), home.clone());
+        env.insert("USERPROFILE".into(), home);
+        // The cache of `GEMINI_HOME`, which the updater does not use, and then a cache of any name.
+        for (cache, is_custom) in [("gemini/cache/agy-fast", false), ("custom", true)] {
+            let cache = root.join(cache);
+            if is_custom {
+                let text = cache.to_string_lossy().into_owned();
+                env.insert("AGY_FAST_CACHE_DIR".into(), text);
+            }
+            let targets = lock_targets_in(&env, &cache.join("agy-fast"), Operation::Install);
+            let held = wait_for_locks(&targets, None, Duration::ZERO, true)?;
+            assert!(held.is_some());
+            let swarm = crate::utils::swarm_rules::try_acquire_swarm_rules_lock(&cache);
+            assert!(swarm.is_ok(), "{}", cache.display());
+            let second = wait_for_locks(&targets, None, Duration::ZERO, true);
+            assert!(second.is_err_and(|e| e.contains("still holds")));
+        }
+        Ok(())
     }
 
     /// Someone deletes the cache directory, with the lock files, while an install runs.

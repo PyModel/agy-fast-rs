@@ -21,7 +21,6 @@ use super::{
     config, escape_posix_double_quoted, lstat_safe, mcp_config, read_file_nofollow_bounded_string,
     write_file_atomically,
 };
-use crate::phase2::updater::UpdateLockGuard;
 use crate::utils::fs_utils::{ResolvedCacheDir, main_home_cache_dir, resolve_agy_fast_cache_dir};
 use crate::utils::rules_profile::{
     RulesProfile, detect_installed_rules_profile, parse_rules_profile, render_compact_plugin_rules,
@@ -29,8 +28,9 @@ use crate::utils::rules_profile::{
 use crate::utils::swarm_rules::{
     GitExcludeLockError, SWARM_RULES_END_MARKER, SWARM_RULES_EXCLUDE_END,
     SWARM_RULES_EXCLUDE_START, SWARM_RULES_START_MARKER, SWARM_RULES_STATE_FILENAME,
-    SwarmRulesLockError, has_live_worktree_using_exclude_entry, is_safe_git_exclude_path,
-    strip_exclude_entry, strip_marked_block, try_acquire_swarm_rules_lock, try_lock_git_exclude,
+    SwarmRulesLock, SwarmRulesLockError, has_live_worktree_using_exclude_entry,
+    is_safe_git_exclude_path, strip_exclude_entry, strip_marked_block,
+    try_acquire_swarm_rules_lock, try_lock_git_exclude,
 };
 
 type GeminiHomeEnv = HashMap<String, String>;
@@ -427,7 +427,7 @@ fn cleanup_tracked_home(home: &ResolvedCacheDir) -> std::io::Result<SwarmCleanup
 
 /// Saves the entries that are still to clean, or deletes the state file when there are none.
 fn save_cleanup(
-    turn: &UpdateLockGuard,
+    turn: &SwarmRulesLock,
     sp: &Path,
     mut state: Value,
     rem: Vec<Value>,
