@@ -29,8 +29,8 @@ use crate::utils::swarm_rules::{
     GitExcludeLockError, SWARM_RULES_END_MARKER, SWARM_RULES_EXCLUDE_END,
     SWARM_RULES_EXCLUDE_START, SWARM_RULES_START_MARKER, SWARM_RULES_STATE_FILENAME,
     SwarmRulesLock, SwarmRulesLockError, has_live_worktree_using_exclude_entry,
-    is_safe_git_exclude_path, strip_exclude_entry, strip_marked_block,
-    try_acquire_swarm_rules_lock, try_lock_git_exclude,
+    has_worktree_with_rules_block, is_safe_git_exclude_path, strip_exclude_entry,
+    strip_marked_block, try_acquire_swarm_rules_lock, try_lock_git_exclude,
 };
 
 type GeminiHomeEnv = HashMap<String, String>;
@@ -577,6 +577,14 @@ fn clean_tracked_entry(entry: &Value, s: &mut SwarmCleanupSummary) -> Result<Vec
             strip_exclude_entry(&ex, item)
         };
         if changed {
+            // The record of that file, here or in another home, removes the line with it.
+            if occupied
+                && let Some(fp) = file
+                && !item.is_empty()
+                && has_worktree_with_rules_block(ep, item, fp)
+            {
+                return Ok(left_in_place);
+            }
             if !occupied && !item.is_empty() && has_live_worktree_using_exclude_entry(ep, item) {
                 return Err(format!(
                     "{}: its '{item}' line still covers a file in that repository. agy-fast removes the line when that file is gone.",

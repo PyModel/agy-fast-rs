@@ -14,8 +14,8 @@ mod state;
 use claims::{forget_created_file, has_rules_block, release_replaced_file};
 pub use git::ensure_git_info_exclude_entry;
 pub(crate) use git::{
-    GitExcludeLockError, has_live_worktree_using_exclude_entry, is_safe_git_exclude_path,
-    strip_exclude_entry, try_lock_git_exclude,
+    GitExcludeLockError, has_live_worktree_using_exclude_entry, has_worktree_with_rules_block,
+    is_safe_git_exclude_path, strip_exclude_entry, try_lock_git_exclude,
 };
 use git::{TrackedState, is_git_tracked_file, resolve_git_repo_info};
 use state::acquire_swarm_rules_lock;
@@ -55,6 +55,10 @@ pub struct SwarmRulesTrackedEntry {
     pub workspace_dir: String,
     pub file_path: String,
     pub created_file: bool,
+    /// The user made this file, so an exclusion that hides it goes as soon as no other worktree
+    /// needs it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub user_file: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclude_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

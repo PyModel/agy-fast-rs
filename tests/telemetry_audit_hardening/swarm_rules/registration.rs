@@ -395,6 +395,7 @@ async fn swarm_rules_full_list_gives_the_oldest_unreachable_record_to_a_new_work
         workspace_dir: dir.to_string_lossy().into_owned(),
         file_path: dir.join("GEMINI.md").to_string_lossy().into_owned(),
         created_file: true,
+        user_file: false,
         exclude_path: None,
         exclude_entry: None,
         updated_at: "2026-01-01T00:00:00.000Z".into(),

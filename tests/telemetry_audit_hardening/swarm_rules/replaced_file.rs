@@ -103,6 +103,68 @@ async fn swarm_rules_keep_an_exclusion_that_another_worktree_needs() -> TestResu
     Ok(())
 }
 
+/// The block is in the file of the user by then, so only the state can say whose file it is.
+#[tokio::test]
+async fn swarm_rules_show_a_file_when_the_other_worktree_goes_later() -> TestResult {
+    let f = with_created_file().await?;
+    let other = f.home.join("other");
+    add_worktree(&f, &other)?;
+    fs::write(f.gemini(), "my notes\n")?;
+    sync_workspace_swarm_rules(&f.options).await;
+    let again = sync_workspace_swarm_rules(&f.options).await;
+    assert_eq!(again.status, SwarmRulesSyncStatus::Unchanged);
+    assert!(excludes(&f)?.contains("/GEMINI.md"), "`other` needs it");
+
+    fs::remove_dir_all(&other)?;
+    let last = sync_workspace_swarm_rules(&f.options).await;
+    assert_eq!(last.status, SwarmRulesSyncStatus::Unchanged);
+    assert_eq!(entry(&f)?.exclude_entry, None);
+    assert!(!excludes(&f)?.contains("/GEMINI.md"));
+    Ok(())
+}
+
+/// Git does not note where the main worktree of a separate Git folder is.
+#[tokio::test]
+async fn swarm_rules_show_a_file_of_a_repository_with_a_separate_git_folder() -> TestResult {
+    for has_other in [false, true] {
+        let f = SyncFixture::new()?;
+        let git_dir = f.home.join("separate");
+        let arg = format!("--separate-git-dir={}", git_dir.display());
+        let mut init = git_cmd(&f.options.workspace_dir, &f.home);
+        assert!(init.args(["init", "-q", &arg]).status()?.success());
+        let excludes = || fs::read_to_string(git_dir.join("info/exclude"));
+        sync_workspace_swarm_rules(&f.options).await;
+        assert!(excludes()?.contains("/GEMINI.md"));
+        if has_other {
+            add_worktree(&f, &f.home.join("other"))?;
+        }
+
+        fs::write(f.gemini(), "my notes\n")?;
+        sync_workspace_swarm_rules(&f.options).await;
+        assert_eq!(excludes()?.contains("/GEMINI.md"), has_other);
+    }
+    Ok(())
+}
+
+/// Turning the setting off in one home must not show the files of another home.
+#[tokio::test]
+async fn swarm_rules_cleanup_keeps_an_exclusion_that_another_home_uses() -> TestResult {
+    for is_own in [false, true] {
+        let f = with_created_file().await?;
+        let other = f.home.join("other");
+        add_worktree(&f, &other)?;
+        if is_own {
+            f.sync_in(&other).await?;
+        }
+        let out = f.disable()?;
+        assert!(out.status.success(), "own: {is_own}: {out:?}");
+        assert!(!f.gemini().exists());
+        assert_eq!(excludes(&f)?.contains("/GEMINI.md"), !is_own);
+        assert!(!f.state().exists(), "own: {is_own}");
+    }
+    Ok(())
+}
+
 /// A deleted worktree that Git still lists needs nothing.
 #[tokio::test]
 async fn swarm_rules_show_a_file_when_the_other_worktree_was_deleted() -> TestResult {
@@ -122,6 +184,7 @@ async fn swarm_rules_show_a_file_when_the_other_worktree_was_deleted() -> TestRe
 async fn swarm_rules_show_a_replacement_that_they_do_not_edit() -> TestResult {
     let near_cap = "x".repeat(23_990);
     let over_cap = "x".repeat(30_000);
+    let huge = "x".repeat(2 * 1024 * 1024);
     let half_block = format!("{SWARM_RULES_START_MARKER}\n{over_cap}");
     let mut cases = vec![
         (
@@ -136,6 +199,7 @@ async fn swarm_rules_show_a_replacement_that_they_do_not_edit() -> TestResult {
             Some(half_block.as_bytes()),
             SwarmRulesSyncStatus::SkippedSizeCap,
         ),
+        (Some(huge.as_bytes()), SwarmRulesSyncStatus::SkippedSizeCap),
         (Some(&b"a\0b"[..]), SwarmRulesSyncStatus::SkippedBinary),
     ];
     if cfg!(unix) {

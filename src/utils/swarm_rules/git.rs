@@ -11,6 +11,7 @@ use crate::utils::fs_utils::{
 };
 use crate::utils::session_workspace::canonicalize_dir_sync;
 
+use super::claims::is_file_of_user;
 use super::{
     ExcludeEntryResult, GIT_CHECK_TIMEOUT_MS, GITDIR_RE, SWARM_RULES_EXCLUDE_END,
     SWARM_RULES_EXCLUDE_START, SWARM_RULES_GIT_META_MAX_BYTES, SWARM_RULES_TARGET_MAX_BYTES,
@@ -21,6 +22,8 @@ use super::{
 pub(super) struct GitRepoInfo {
     pub(super) repo_root: PathBuf,
     pub(super) git_common_dir: PathBuf,
+    /// Not a linked worktree.
+    is_main_worktree: bool,
 }
 
 pub(super) fn resolve_git_repo_info_sync(workspace_dir: &Path) -> Option<GitRepoInfo> {
@@ -90,6 +93,7 @@ pub(super) fn resolve_git_repo_info_sync(workspace_dir: &Path) -> Option<GitRepo
                 }
                 // A bad exclude path must not bypass the index check. Validate it at use.
                 return Some(GitRepoInfo {
+                    is_main_worktree: common == gd,
                     repo_root: current,
                     git_common_dir: common,
                 });
@@ -506,9 +510,26 @@ fn main_worktree_of(git_common_dir: &Path) -> MainWorktree {
 }
 
 pub(crate) fn has_live_worktree_using_exclude_entry(exclude_path: &Path, entry: &str) -> bool {
-    has_worktree_file(exclude_path, entry, |_, file| {
+    has_worktree_file(exclude_path, entry, None, |_, file| {
         path_present_or_unreadable(file)
     })
+}
+
+/// Whether a worktree still has a file with the managed block, after the cleanup of `file`. Another
+/// record, of this Gemini home or of another one, then still uses the exclusion.
+pub(crate) fn has_worktree_with_rules_block(exclude_path: &Path, entry: &str, file: &Path) -> bool {
+    let main = main_worktree_with(file).or_else(|| file.parent().map(Path::to_path_buf));
+    has_worktree_file(exclude_path, entry, main, |_, file| {
+        path_present_or_unreadable(file) && !is_file_of_user(file)
+    })
+}
+
+/// The root of the main worktree, if `file` is in it. The Git folder does not always name it, for
+/// example after `git init --separate-git-dir`.
+fn main_worktree_with(file: &Path) -> Option<PathBuf> {
+    resolve_git_repo_info_sync(file.parent()?)
+        .filter(|info| info.is_main_worktree)
+        .map(|info| info.repo_root)
 }
 
 /// Whether the exclusion can still cover a file in another worktree than the one of `own_file`.
@@ -519,7 +540,8 @@ pub(super) fn has_other_worktree_using_exclude_entry(
     own_file: &Path,
 ) -> bool {
     let own = path_compare_key(&own_file.to_string_lossy());
-    has_worktree_file(&target.exclude_path, &target.entry, |root, file| {
+    let main = main_worktree_with(own_file);
+    has_worktree_file(&target.exclude_path, &target.entry, main, |root, file| {
         path_compare_key(&file.to_string_lossy()) != own
             && (path_present_or_unreadable(file)
                 || (!path_present_or_unreadable(&root.join(".git"))
@@ -528,10 +550,12 @@ pub(super) fn has_other_worktree_using_exclude_entry(
 }
 
 /// Whether `needs_entry` is true for the root of a worktree and the path of `entry` in it.
-/// Anything unclear counts as a need.
+/// Anything unclear counts as a need. `main_if_unknown` is the main worktree for a Git folder that
+/// does not name it.
 fn has_worktree_file(
     exclude_path: &Path,
     entry: &str,
+    main_if_unknown: Option<PathBuf>,
     needs_entry: impl Fn(&Path, &Path) -> bool,
 ) -> bool {
     const MAX_WORKTREE_SCAN: usize = 256;
@@ -557,13 +581,19 @@ fn has_worktree_file(
         return true;
     }
     let is_used = |root: &Path| needs_entry(root, &root.join(rel));
-    match main_worktree_of(git_common_dir) {
-        MainWorktree::At(main_root) if is_used(&main_root) => {
-            return true;
+    let main_root = match main_worktree_of(git_common_dir) {
+        MainWorktree::At(root) => Some(root),
+        MainWorktree::None => None,
+        MainWorktree::Unknown => {
+            // Without a root, the line may still cover a file in it.
+            let Some(root) = main_if_unknown else {
+                return true;
+            };
+            Some(root)
         }
-        // Nothing says where the main worktree is, so the line may still cover a file in it.
-        MainWorktree::Unknown => return true,
-        MainWorktree::At(_) | MainWorktree::None => {}
+    };
+    if main_root.is_some_and(|root| is_used(&root)) {
+        return true;
     }
     let worktrees_dir = git_common_dir.join("worktrees");
     match std::fs::symlink_metadata(&worktrees_dir) {
@@ -769,6 +799,7 @@ mod tests {
             workspace_dir: gone.to_string_lossy().into_owned(),
             file_path: gone.join("GEMINI.md").to_string_lossy().into_owned(),
             created_file: true,
+            user_file: false,
             exclude_path: Some(added.exclude_path.to_string_lossy().into_owned()),
             exclude_entry: Some(added.entry),
             updated_at: "2026-01-01T00:00:00.000Z".into(),
@@ -806,6 +837,7 @@ mod tests {
             workspace_dir: dir.to_string_lossy().into_owned(),
             file_path: dir.join("GEMINI.md").to_string_lossy().into_owned(),
             created_file: true,
+            user_file: false,
             exclude_path: exclude.map(|e| e.exclude_path.to_string_lossy().into_owned()),
             exclude_entry: exclude.map(|e| e.entry.clone()),
             updated_at: "2026-01-01T00:00:00.000Z".into(),

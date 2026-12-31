@@ -92,8 +92,8 @@ pub(super) fn forget_created_file(
 }
 
 /// Whether what is at `path` cannot be the file of agy-fast: no regular file, or no managed block.
-fn is_file_of_user(path: &Path) -> bool {
-    const MAX_BYTES: u64 = 1024 * 1024;
+pub(super) fn is_file_of_user(path: &Path) -> bool {
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };

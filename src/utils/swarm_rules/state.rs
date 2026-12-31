@@ -211,6 +211,7 @@ fn detach_workspace(record: &mut SwarmRulesTrackedEntry) {
     record.workspace_dir.clear();
     record.file_path.clear();
     record.created_file = false;
+    record.user_file = false;
 }
 
 fn register(
@@ -243,6 +244,8 @@ fn register(
     }
     if let Some(prev) = previous {
         entry.created_file |= prev.created_file;
+        // A file that agy-fast creates now is not the one that the record is about.
+        entry.user_file |= prev.user_file && !entry.created_file;
         if entry.exclude_path.is_none() {
             entry.exclude_path.clone_from(&prev.exclude_path);
             entry.exclude_entry.clone_from(&prev.exclude_entry);
@@ -312,6 +315,7 @@ pub(super) fn commit_swarm_rules_sync(
             .into_owned(),
         file_path: gemini_path.to_string_lossy().into_owned(),
         created_file: previous.is_none(),
+        user_file: previous.is_some() && !has_block,
         exclude_path: exclude.map(|e| e.exclude_path.to_string_lossy().into_owned()),
         exclude_entry: exclude.map(|e| e.entry.clone()),
         updated_at: format!("{:.3}", Timestamp::now()),
@@ -328,9 +332,9 @@ pub(super) fn commit_swarm_rules_sync(
         .transpose()?;
     // The exclusion was for the file that agy-fast created, and the user has made another one since.
     // A failure ends the sync before it adds the block, so that the next session tries again. When
-    // another worktree needs the line, it stays, and later sessions find the block and keep it.
+    // another worktree needs the line, it stays, and a later session looks again.
     if previous.is_some()
-        && !has_block
+        && next.entries.first().is_some_and(|entry| entry.user_file)
         && let Some(target) = exclude
         && hides_user_file(target, gemini_path)
     {
@@ -339,6 +343,7 @@ pub(super) fn commit_swarm_rules_sync(
         }
         forget_exclusion(&mut next, target);
         forget_exclusion(&mut state, target);
+        is_stale = true;
     }
     let (state, next) = (state, next);
     // Register before publishing either change, so cleanup can find it after interruption.
@@ -831,6 +836,7 @@ mod tests {
                     workspace_dir: dir.to_string_lossy().into_owned(),
                     file_path: dir.join("GEMINI.md").to_string_lossy().into_owned(),
                     created_file: true,
+                    user_file: false,
                     exclude_path: None,
                     exclude_entry: None,
                     updated_at: "2026-01-01T00:00:00Z".into(),
