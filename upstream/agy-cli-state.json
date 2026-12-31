@@ -1,11 +1,18 @@
 {
   "upstreamRepo": "google-antigravity/antigravity-cli",
-  "latestVersion": "1.6.6",
-  "latestTag": "1.6.6",
-  "latestReleaseUrl": "https://github.com/google-antigravity/antigravity-cli/releases/tag/1.6.6",
-  "publishedAt": "2026-12-30T05:03:22Z",
-  "changelogSha256": "2294912eb9cb6bdd81956e3a39bd9a47df42d15d425d718deae84a5cc03b5ad7",
+  "latestVersion": "1.6.7",
+  "latestTag": "1.6.7",
+  "latestReleaseUrl": "https://github.com/google-antigravity/antigravity-cli/releases/tag/1.6.7",
+  "publishedAt": "2026-12-31T03:16:12Z",
+  "changelogSha256": "4a6f22b5f1ef59afd5698638e6f79fef0c50867589d554e939cce11a211ce550",
   "trackedReleases": [
+    {
+      "version": "1.6.7",
+      "tag": "1.6.7",
+      "publishedAt": "2026-12-31T03:16:12Z",
+      "url": "https://github.com/google-antigravity/antigravity-cli/releases/tag/1.6.7",
+      "highlightCount": 29
+    },
     {
       "version": "1.6.6",
       "tag": "1.6.6",
@@ -68,13 +75,6 @@
       "publishedAt": "2026-12-15T01:51:04Z",
       "url": "https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.31",
       "highlightCount": 21
-    },
-    {
-      "version": "1.5.30",
-      "tag": "1.5.30",
-      "publishedAt": "2026-12-12T08:02:08Z",
-      "url": "https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.30",
-      "highlightCount": 22
     }
   ]
 }
