@@ -10,6 +10,8 @@ use std::time::Duration;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Unused,
+    /// The system refused the thread, so the text is still due.
+    Refused,
     Printing,
     Printed,
 }
@@ -56,18 +58,23 @@ impl Warning {
     fn give_with(&'static self, spawn_printer: impl FnOnce(&'static Self) -> bool) {
         {
             let mut state = self.state();
-            if *state != State::Unused {
+            if matches!(*state, State::Printing | State::Printed) {
                 return;
             }
             *state = State::Printing;
         }
         if !spawn_printer(self) {
-            self.set(State::Unused);
+            self.set(State::Refused);
         }
     }
 
-    /// Lets a print that has begun finish before the process ends, for at most `timeout`.
-    pub(super) fn finish(&self, timeout: Duration) {
+    /// Tries a refused print once more, and lets a print that has begun finish before the process
+    /// ends, for at most `timeout`.
+    pub(super) fn finish(&'static self, timeout: Duration) {
+        let is_due = *self.state() == State::Refused;
+        if is_due {
+            self.give();
+        }
         let is_printing = |state: &mut State| *state == State::Printing;
         let _ = self
             .printed
@@ -100,22 +107,27 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_thread_prints_nothing_until_a_later_call() {
+    fn after_a_refused_thread_a_later_call_or_the_end_prints() {
         static PRINTS: AtomicU32 = AtomicU32::new(0);
-        static WARNING: Warning = Warning::new(|| {
-            PRINTS.fetch_add(1, Ordering::Relaxed);
-        });
+        const fn warning() -> Warning {
+            Warning::new(|| {
+                PRINTS.fetch_add(1, Ordering::Relaxed);
+            })
+        }
+        static AT_THE_END: Warning = warning();
+        static LATER: Warning = warning();
         let start = Instant::now();
-        WARNING.give_with(|_| false);
-        WARNING.finish(Duration::from_secs(20));
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "nothing to wait for"
-        );
-        assert_eq!(PRINTS.load(Ordering::Relaxed), 0);
-        WARNING.give();
-        WARNING.finish(Duration::from_secs(20));
+        for warning in [&AT_THE_END, &LATER] {
+            warning.give_with(|_| false);
+            warning.give_with(|_| false);
+        }
+        assert_eq!(PRINTS.load(Ordering::Relaxed), 0, "never in place");
+        AT_THE_END.finish(Duration::from_secs(20));
         assert_eq!(PRINTS.load(Ordering::Relaxed), 1);
+        LATER.give();
+        LATER.finish(Duration::from_secs(20));
+        assert_eq!(PRINTS.load(Ordering::Relaxed), 2);
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
