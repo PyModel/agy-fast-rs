@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 
+use super::warning::Warning;
 use super::{Consent, TelemetryEvent, TelemetryPaths, writer};
 use crate::utils::fs_utils::{
     create_strict_dir_0700, fingerprint_from_meta, is_owned_by_current_user, random_hex_bytes,
@@ -37,11 +38,14 @@ pub(super) struct Lease {
     activity: AtomicU64,
     paths: TelemetryPaths,
     consent: Consent,
-    warned: AtomicBool,
 }
 
-pub(crate) fn report_unavailable() {
+pub(super) static UNAVAILABLE_WARNING: Warning = Warning::new(|| {
     let _ = std::io::stderr().write_all(b"agy-fast: MCP connection telemetry unavailable\n");
+});
+
+pub(crate) fn report_unavailable() {
+    UNAVAILABLE_WARNING.give();
 }
 
 impl Lease {
@@ -52,13 +56,6 @@ impl Lease {
             activity: AtomicU64::new(LOADED),
             paths: paths.clone(),
             consent,
-            warned: AtomicBool::new(false),
-        }
-    }
-
-    fn warn_once(&self) {
-        if !self.warned.swap(true, Ordering::Relaxed) {
-            report_unavailable();
         }
     }
 
@@ -106,7 +103,7 @@ impl Lease {
             Ok(len) => len,
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(_) => {
-                self.warn_once();
+                report_unavailable();
                 return;
             }
         };
@@ -115,7 +112,7 @@ impl Lease {
             *marker = self.create_file();
         }
         let Some(marker) = marker else {
-            self.warn_once();
+            report_unavailable();
             return;
         };
         let state = self.state_at(self.started.elapsed().as_secs());
@@ -125,7 +122,7 @@ impl Lease {
             marker.file.set_len(state)
         };
         if updated.is_err() {
-            self.warn_once();
+            report_unavailable();
         }
     }
 }
@@ -216,7 +213,7 @@ impl Leases {
         }
         self.retire_closed();
         if self.active.len() >= MAX_ENTRIES {
-            lease.warn_once();
+            report_unavailable();
             return;
         }
         let mut marker = None;
@@ -250,7 +247,7 @@ impl ConnectionGuard {
         let lease = Arc::new(Lease::new(paths, consent));
         let is_registered = writer::register_connection(Arc::downgrade(&lease));
         if !is_registered {
-            lease.warn_once();
+            report_unavailable();
         }
         Self {
             lease,

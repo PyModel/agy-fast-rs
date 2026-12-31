@@ -2,7 +2,7 @@
 //! single-syscall writer for short-lived CLI/hook invocations.
 
 use super::config::Consent;
-use super::connections::{Lease, Leases, PULSE, PendingLeases};
+use super::connections::{Lease, Leases, PULSE, PendingLeases, UNAVAILABLE_WARNING};
 use super::ledger::Ledger;
 use super::recorder::{Record, Recorder};
 use super::warning::Warning;
@@ -20,7 +20,7 @@ use super::storage::{
 
 const CHANNEL_CAPACITY: usize = 512;
 const SEND_RETRY_INTERVAL: Duration = Duration::from_millis(1);
-const WARNING_TIMEOUT: Duration = Duration::from_millis(100);
+const WARNING_TIMEOUT: Duration = Duration::from_millis(500);
 
 enum WriterMsg {
     Connection(Weak<Lease>),
@@ -252,12 +252,15 @@ pub fn flush_background(timeout: Duration) {
 /// Drain the queue before the process exits, waiting about `timeout` in all (a retry sleep and
 /// thread scheduling can add a little). Losses that no later event carried are written as one gap
 /// marker. When the time ends first, the process exits before the writer can tell the user, so this
-/// does. A warning that nobody reads adds at most 100 ms.
+/// does. A warning that nobody reads adds at most half a second.
 pub fn close_background(timeout: Duration) {
     if !settles_all(BG_WRITER.get(), &LEDGER, timeout) {
         LOSS_WARNING.give();
     }
-    LOSS_WARNING.finish(WARNING_TIMEOUT);
+    let deadline = Instant::now() + WARNING_TIMEOUT;
+    for warning in [&LOSS_WARNING, &UNAVAILABLE_WARNING] {
+        warning.finish(deadline.saturating_duration_since(Instant::now()));
+    }
 }
 
 /// Closes the writer. Without one, because the system refused the thread, only the ledger knows

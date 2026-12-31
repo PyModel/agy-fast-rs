@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 use std::fs;
+#[cfg(unix)]
+use std::io::{PipeReader, PipeWriter};
 use std::path::Path;
 #[cfg(unix)]
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -154,32 +156,20 @@ fn a_server_that_ends_with_unwritten_calls_warns_once() -> TestResult {
     Ok(())
 }
 
-/// The host keeps `stderr` open and full, and never reads it.
+/// A pipe that stays full until the reader closes.
 #[cfg(unix)]
-#[test]
-fn a_warning_that_nobody_reads_does_not_hold_up_the_exit() -> TestResult {
+fn full_pipe() -> std::io::Result<(PipeReader, PipeWriter)> {
     use std::io::Write;
-    use std::os::unix::fs::DirBuilderExt;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let tmp = tempfile::tempdir()?;
-    let root = fs::canonicalize(tmp.path())?;
-    let env = env_of(&root);
-    let paths = resolve_telemetry_paths(Some(&env)).ok_or("no telemetry paths")?;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&paths.telemetry_dir)?;
-    let lock = lock_store(&paths)?;
-
-    let (unread, mut stderr) = std::io::pipe()?;
-    let for_server = stderr.try_clone()?;
+    let (unread, mut writer) = std::io::pipe()?;
+    let for_server = writer.try_clone()?;
     let filled = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&filled);
     // It stops at a full pipe, and ends when `unread` closes.
-    let blocked = std::thread::spawn(move || {
-        while stderr.write_all(b"x").is_ok() {
+    std::thread::spawn(move || {
+        while writer.write_all(b"x").is_ok() {
             count.fetch_add(1, Ordering::Relaxed);
         }
     });
@@ -188,22 +178,48 @@ fn a_warning_that_nobody_reads_does_not_hold_up_the_exit() -> TestResult {
         before = filled.load(Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(200));
     }
+    Ok((unread, for_server))
+}
 
-    let (mut child, stdin) = server_after_one_call(&root, &env, for_server.into())?;
-    drop(stdin);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut exit = child.try_wait()?;
-    while exit.is_none() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-        exit = child.try_wait()?;
+/// The host keeps `stderr` open and full, and never reads it.
+#[cfg(unix)]
+#[test]
+fn a_warning_that_nobody_reads_holds_up_neither_the_store_nor_the_exit() -> TestResult {
+    use std::os::unix::fs::DirBuilderExt;
+
+    for is_locked in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let env = env_of(&root);
+        let paths = resolve_telemetry_paths(Some(&env)).ok_or("no telemetry paths")?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&paths.telemetry_dir)?;
+        // No marker of the connection fits here, so the writer thread warns about that first.
+        fs::write(paths.telemetry_dir.join("connections"), "")?;
+        let lock = is_locked.then(|| lock_store(&paths)).transpose()?;
+        let (unread, stderr) = full_pipe()?;
+
+        let (mut child, stdin) = server_after_one_call(&root, &env, stderr.into())?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !is_locked && read_events(&paths).events.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(stdin);
+        let mut exit = child.try_wait()?;
+        while exit.is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            exit = child.try_wait()?;
+        }
+        if exit.is_none() {
+            child.kill()?;
+            child.wait()?;
+        }
+        drop((unread, lock));
+        assert_eq!(read_events(&paths).events.len(), usize::from(!is_locked));
+        assert!(exit.is_some_and(|status| status.success()), "{exit:?}");
     }
-    if exit.is_none() {
-        child.kill()?;
-        child.wait()?;
-    }
-    drop((unread, lock));
-    assert!(blocked.join().is_ok());
-    assert!(exit.is_some_and(|status| status.success()), "{exit:?}");
     Ok(())
 }
 
