@@ -264,6 +264,11 @@ main() {
     run_step 600 "Tests (lib, bin, integration, doc)" cargo test --locked --no-fail-fast
   fi
 
+  # The reminder trial exists only in a build with this variable. Its own target directory keeps
+  # that build out of `target/debug`.
+  run_step 600 "Reminder trial tests (trial build)" env AGY_FAST_REMINDER_TRIAL=1 \
+    cargo test --locked --target-dir target/reminder-trial --test routing_hook_rearm -- --include-ignored
+
   if should_run_msrv_check "$MSRV_RAW" "$ACTIVE_TOOLCHAIN" "${CHECK_FORCE_MSRV:-0}"; then
     run_step 600 "MSRV ${MSRV_TOOLCHAIN} check" env -u RUSTC -u CARGO_BUILD_RUSTC cargo +"${MSRV_TOOLCHAIN}" check --locked --target-dir "$MSRV_DIR"
     if [[ -n "${GITHUB_ACTIONS:-}" || "${CHECK_CLEAN_MSRV:-0}" == "1" ]]; then
