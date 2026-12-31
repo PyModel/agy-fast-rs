@@ -33,15 +33,27 @@ impl Warning {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn print_now(&self) {
-        (self.print)();
-        *self.state() = State::Printed;
+    fn set(&self, state: State) {
+        *self.state() = state;
         self.printed.notify_all();
     }
 
-    /// Only the first call prints. It does not wait for the print, unless the system refuses the
-    /// thread.
+    fn spawn_printer(&'static self) -> bool {
+        let printer = thread::Builder::new().name("agy-fast-warn".to_owned());
+        let print = || {
+            (self.print)();
+            self.set(State::Printed);
+        };
+        printer.spawn(print).is_ok()
+    }
+
+    /// Prints once, without waiting for it. When the system refuses the thread, a later call tries
+    /// again. A print in place could block for good, and a missing warning is better than that.
     pub(super) fn give(&'static self) {
+        self.give_with(Self::spawn_printer);
+    }
+
+    fn give_with(&'static self, spawn_printer: impl FnOnce(&'static Self) -> bool) {
         {
             let mut state = self.state();
             if *state != State::Unused {
@@ -49,9 +61,8 @@ impl Warning {
             }
             *state = State::Printing;
         }
-        let printer = thread::Builder::new().name("agy-fast-warn".to_owned());
-        if printer.spawn(|| self.print_now()).is_err() {
-            self.print_now();
+        if !spawn_printer(self) {
+            self.set(State::Unused);
         }
     }
 
@@ -85,6 +96,25 @@ mod tests {
         assert_eq!(PRINTS.load(Ordering::Relaxed), 1);
         SLOW.give();
         SLOW.finish(Duration::from_secs(20));
+        assert_eq!(PRINTS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_refused_thread_prints_nothing_until_a_later_call() {
+        static PRINTS: AtomicU32 = AtomicU32::new(0);
+        static WARNING: Warning = Warning::new(|| {
+            PRINTS.fetch_add(1, Ordering::Relaxed);
+        });
+        let start = Instant::now();
+        WARNING.give_with(|_| false);
+        WARNING.finish(Duration::from_secs(20));
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "nothing to wait for"
+        );
+        assert_eq!(PRINTS.load(Ordering::Relaxed), 0);
+        WARNING.give();
+        WARNING.finish(Duration::from_secs(20));
         assert_eq!(PRINTS.load(Ordering::Relaxed), 1);
     }
 
