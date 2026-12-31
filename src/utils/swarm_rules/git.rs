@@ -512,7 +512,8 @@ pub(crate) fn has_live_worktree_using_exclude_entry(exclude_path: &Path, entry: 
 }
 
 /// Whether the exclusion can still cover a file in another worktree than the one of `own_file`.
-/// A worktree on a volume that is away counts, because its file comes back with the volume.
+/// A worktree on a volume that is away counts, because its file comes back with the volume. Its root
+/// is then missing, or an empty mount point without `.git`.
 pub(super) fn has_other_worktree_using_exclude_entry(
     target: &ExcludeEntryResult,
     own_file: &Path,
@@ -521,7 +522,8 @@ pub(super) fn has_other_worktree_using_exclude_entry(
     has_worktree_file(&target.exclude_path, &target.entry, |root, file| {
         path_compare_key(&file.to_string_lossy()) != own
             && (path_present_or_unreadable(file)
-                || (!path_present_or_unreadable(root) && !is_deleted_dir(root)))
+                || (!path_present_or_unreadable(&root.join(".git"))
+                    && (path_present_or_unreadable(root) || !is_deleted_dir(root))))
     })
 }
 

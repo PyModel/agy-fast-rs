@@ -80,13 +80,16 @@ fn add_worktree(f: &SyncFixture, path: &Path) -> TestResult {
 /// All worktrees of a repository share one exclusion. One on a volume that is away still needs it.
 #[tokio::test]
 async fn swarm_rules_keep_an_exclusion_that_another_worktree_needs() -> TestResult {
-    for is_away in [false, true] {
+    for volume_is in ["here", "away", "an empty mount point"] {
         let f = with_created_file().await?;
         let volume = f.home.join("volume");
         fs::create_dir(&volume)?;
         add_worktree(&f, &volume.join("other"))?;
-        if is_away {
+        if volume_is != "here" {
             fs::rename(&volume, f.home.join("away"))?;
+        }
+        if volume_is == "an empty mount point" {
+            fs::create_dir_all(volume.join("other"))?;
         }
         fs::write(f.gemini(), "my notes\n")?;
 
@@ -95,7 +98,7 @@ async fn swarm_rules_keep_an_exclusion_that_another_worktree_needs() -> TestResu
         let entry = entry(&f)?;
         assert!(!entry.created_file);
         assert_eq!(entry.exclude_entry.as_deref(), Some("/GEMINI.md"));
-        assert!(excludes(&f)?.contains("/GEMINI.md"), "away: {is_away}");
+        assert!(excludes(&f)?.contains("/GEMINI.md"), "{volume_is}");
     }
     Ok(())
 }
@@ -119,6 +122,7 @@ async fn swarm_rules_show_a_file_when_the_other_worktree_was_deleted() -> TestRe
 async fn swarm_rules_show_a_replacement_that_they_do_not_edit() -> TestResult {
     let near_cap = "x".repeat(23_990);
     let over_cap = "x".repeat(30_000);
+    let half_block = format!("{SWARM_RULES_START_MARKER}\n{over_cap}");
     let mut cases = vec![
         (
             Some(near_cap.as_bytes()),
@@ -126,6 +130,10 @@ async fn swarm_rules_show_a_replacement_that_they_do_not_edit() -> TestResult {
         ),
         (
             Some(over_cap.as_bytes()),
+            SwarmRulesSyncStatus::SkippedSizeCap,
+        ),
+        (
+            Some(half_block.as_bytes()),
             SwarmRulesSyncStatus::SkippedSizeCap,
         ),
         (Some(&b"a\0b"[..]), SwarmRulesSyncStatus::SkippedBinary),

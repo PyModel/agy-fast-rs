@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use agy_fast::utils::swarm_rules::{
     SWARM_RULES_EXCLUDE_END, SWARM_RULES_EXCLUDE_START, SWARM_RULES_MAX_TRACKED,
-    SWARM_RULES_STATE_FILENAME, SwarmRulesStateFile, SwarmRulesSyncOptions, SwarmRulesSyncStatus,
-    SwarmRulesTrackedEntry, sync_workspace_swarm_rules,
+    SWARM_RULES_START_MARKER, SWARM_RULES_STATE_FILENAME, SwarmRulesStateFile,
+    SwarmRulesSyncOptions, SwarmRulesSyncStatus, SwarmRulesTrackedEntry,
+    sync_workspace_swarm_rules,
 };
 
 use super::runtime_cache::{hold_exclusive_lock, real_home};

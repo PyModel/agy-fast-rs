@@ -100,8 +100,12 @@ fn is_file_of_user(path: &Path) -> bool {
     if !meta.is_file() {
         return true;
     }
-    read_regular_file_nofollow_bounded(path, MAX_BYTES, false)
-        .is_ok_and(|raw| memchr::memmem::find(&raw, SWARM_RULES_START_MARKER.as_bytes()).is_none())
+    let find = |raw: &[u8], marker: &str| memchr::memmem::find(raw, marker.as_bytes());
+    read_regular_file_nofollow_bounded(path, MAX_BYTES, false).is_ok_and(|raw| {
+        find(&raw, SWARM_RULES_START_MARKER)
+            .and_then(|start| find(&raw[start..], SWARM_RULES_END_MARKER))
+            .is_none()
+    })
 }
 
 /// Whether `path` is a link to a file that has the managed block, or that cannot be read. The user
