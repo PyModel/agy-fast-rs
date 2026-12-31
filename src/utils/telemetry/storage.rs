@@ -243,7 +243,7 @@ pub fn serialize_event_bounded(event: &TelemetryEvent) -> Option<String> {
 /// Append one serialized NDJSON event line into a verified `0o700` telemetry directory,
 /// rotating and enforcing hard disk caps fail-open.
 pub fn append_line_to_verified_dir(real_dir: &Path, line: &str, policy: RotationPolicy) -> bool {
-    append_line_to_stream(real_dir, line, policy, EVENTS_STREAM)
+    append_line_to_stream(real_dir, line, policy, EVENTS_STREAM, || true) == Append::Written
 }
 
 /// Keep hook observations separate from tool calls.
@@ -252,35 +252,49 @@ pub fn append_hook_attribution_to_verified_dir(
     line: &str,
     policy: RotationPolicy,
 ) -> bool {
-    append_line_to_stream(real_dir, line, policy, HOOK_ATTR_STREAM)
+    append_line_to_stream(real_dir, line, policy, HOOK_ATTR_STREAM, || true) == Append::Written
 }
 
-fn append_line_to_stream(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Append {
+    Written,
+    Refused,
+    /// `is_allowed` said no.
+    Denied,
+}
+
+/// `is_allowed` decides last, after the wait for the lock. The user can turn telemetry off during
+/// that wait.
+pub(super) fn append_line_to_stream(
     real_dir: &Path,
     line: &str,
     policy: RotationPolicy,
     stream: SegmentStream,
-) -> bool {
+    is_allowed: impl FnOnce() -> bool,
+) -> Append {
     if line.is_empty() || line.len() > MAX_EVENT_LINE_BYTES || line.contains(['\n', '\r']) {
-        return false;
+        return Append::Refused;
     }
     if !verify_real_dir_owned(real_dir) {
-        return false;
+        return Append::Refused;
     }
     let Some(shared_lock) =
         StreamLock::acquire_shared(real_dir, stream.lock_name, Duration::from_millis(200))
     else {
-        return false;
+        return Append::Refused;
     };
+    if !is_allowed() {
+        return Append::Denied;
+    }
     let active_path = real_dir.join(stream.active_name);
     // Reject symlinks before attempting to append.
     if let Ok(meta) = fs::symlink_metadata(&active_path)
         && (meta.file_type().is_symlink() || !meta.is_file() || !is_owned_by_current_user(&meta))
     {
-        return false;
+        return Append::Refused;
     }
     let Ok(mut file) = open_append_nofollow(&active_path) else {
-        return false;
+        return Append::Refused;
     };
     // A short write (full disk) can leave a fragment at the tail. End it first, so it stays one
     // corrupt line instead of swallowing this record; a clean file gets no blank lines. The check
@@ -295,7 +309,7 @@ fn append_line_to_stream(
     // One bounded write (<= MAX_EVENT_LINE_BYTES + 2 = 2050 B) on an O_APPEND fd keeps concurrent
     // multi-process NDJSON lines atomic and free of interleaving.
     if !write_record(&mut file, &payload) {
-        return false;
+        return Append::Refused;
     }
     let current_len = file.metadata().map_or(0, |m| m.len());
     drop(file);
@@ -304,7 +318,7 @@ fn append_line_to_stream(
     if current_len >= policy.max_segment_bytes {
         rotate_and_enforce_budget(real_dir, policy, stream);
     }
-    true
+    Append::Written
 }
 
 /// Writes `payload`, which ends with the record's newline, in one write. Returns `true` when the

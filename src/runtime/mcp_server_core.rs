@@ -24,7 +24,7 @@ use crate::utils::mcp_cwd::{
 };
 use crate::utils::session_workspace::{detect_plugin_install_dir, resolve_tilde_path};
 use crate::utils::telemetry::connections::ConnectionGuard;
-use crate::utils::telemetry::{TelemetryPaths, is_telemetry_enabled, resolve_telemetry_paths};
+use crate::utils::telemetry::{Consent, resolve_telemetry_paths};
 use crate::utils::utf16::js_trim;
 
 /// Advertised `MCP` server version (matches `package.json`).
@@ -413,7 +413,7 @@ struct CwdResolver {
     process_cwd: Arc<dyn Fn() -> PathBuf + Send + Sync>,
     script_plugin_root: PathBuf,
     shared: Arc<Mutex<SharedServerState>>,
-    telemetry: Option<(TelemetryPaths, Arc<ConnectionGuard>)>,
+    telemetry: Option<Arc<ConnectionGuard>>,
 }
 
 impl CwdResolver {
@@ -540,7 +540,7 @@ where
             use crate::utils::telemetry::{self, CallStats, EventAttribution, TelemetrySurface};
             use std::sync::atomic::Ordering;
 
-            let Some((paths, connection)) = resolver.telemetry.clone() else {
+            let Some(connection) = resolver.telemetry.clone() else {
                 return Ok(match resolver.resolve(tool_name, args) {
                     Ok((args, cwd)) => invoke(args, cwd).await,
                     Err(text) => McpToolResult {
@@ -592,9 +592,7 @@ where
                 if let Some(ctx) = trace {
                     event.apply_attribution(&EventAttribution::from_trace_context(&ctx));
                 }
-                event.instance_id = Some(connection.id().to_owned());
-                event.sequence = Some(connection.next_sequence());
-                telemetry::enqueue_mcp_event(event, paths);
+                connection.record(event);
             });
             Ok(result)
         })
@@ -658,7 +656,9 @@ pub fn create_agy_fast_server(options: AgyFastServerOptions) -> Result<McpStdioS
     let roots_env = env.clone();
     let roots_plugin_root = script_plugin_root.clone();
 
-    let telemetry = is_telemetry_enabled(env_ref)
+    let consent = Consent::Saved(env.clone().map(Arc::new));
+    let telemetry = consent
+        .is_granted()
         .then(|| {
             let paths = resolve_telemetry_paths(env_ref);
             if paths.is_none() {
@@ -667,11 +667,8 @@ pub fn create_agy_fast_server(options: AgyFastServerOptions) -> Result<McpStdioS
             paths
         })
         .flatten()
-        .map(|paths| {
-            let guard = Arc::new(ConnectionGuard::new(&paths));
-            (paths, guard)
-        });
-    let init_connection = telemetry.as_ref().map(|(_, guard)| Arc::clone(guard));
+        .map(|paths| Arc::new(ConnectionGuard::new(&paths, consent)));
+    let init_connection = telemetry.clone();
 
     let server = McpStdioServer::new(McpServerOptions {
         name: "agy-fast".to_owned(),

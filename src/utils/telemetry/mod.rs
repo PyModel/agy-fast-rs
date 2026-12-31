@@ -11,9 +11,12 @@ mod config;
 pub mod connections;
 mod diagnostics;
 mod event;
+mod ledger;
+mod recorder;
 pub mod redact;
 mod stats;
 pub mod storage;
+mod warning;
 pub mod writer;
 
 pub use attribution::{
@@ -21,6 +24,7 @@ pub use attribution::{
     hash_session_key, model_matches_filter, parse_model_id, parse_traceparent, sanitize_model_name,
 };
 pub use compact::prune_legacy_telemetry;
+pub(crate) use config::Consent;
 pub use config::{
     flush_on_shutdown, is_telemetry_enabled, parse_telemetry_bool_value, parse_telemetry_flag_str,
 };

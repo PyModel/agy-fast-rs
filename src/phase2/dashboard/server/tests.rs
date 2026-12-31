@@ -467,3 +467,74 @@ fn live_expiry_follows_the_minute_bucket_without_file_changes() {
     assert!(!advance_live_window(&mut fixed, now + 60_000));
     assert!(!advance_live_window(&mut bounded, now + 60_000));
 }
+
+#[test]
+fn a_panic_during_a_scan_does_not_hide_the_transcripts() -> Result<(), Box<dyn std::error::Error>> {
+    let brain = tempfile::tempdir()?;
+    let session = brain.path().join("session");
+    fs::create_dir_all(&session)?;
+    let transcript = session.join("transcript.jsonl");
+    fs::write(
+        &transcript,
+        concat!(
+            "{\"step_index\":0,\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-xhigh\",",
+            "\"created_at\":\"2026-12-25T10:00:00.000Z\",\"input_tokens\":500,\"output_tokens\":25}\n"
+        ),
+    )?;
+    // A new file is parsed again on each scan. An older one shows whether the cache was dropped.
+    let settled = SystemTime::now()
+        .checked_sub(Duration::from_secs(10))
+        .ok_or("system clock before UNIX_EPOCH")?;
+    File::options()
+        .write(true)
+        .open(&transcript)?
+        .set_modified(settled)?;
+    let mut server = DashboardServer::start(DashboardServerConfig {
+        port: Some(0),
+        initial_window: DashboardTimeWindow::default(),
+        sources: DashboardDataSources {
+            telemetry_sources: Some(Vec::new()),
+            transcript_roots: Some(vec![brain.path().to_path_buf()]),
+            telemetry_enabled: Some(true),
+        },
+        poll_interval_ms: 15,
+    })?;
+    if let Some(h) = server.scan_handle.take() {
+        let _ = h.join();
+    }
+    let old_generation = server.state.lock_corpus().generation();
+
+    let state = Arc::clone(&server.state);
+    let scan = thread::spawn(move || {
+        let _corpus = state.lock_corpus();
+        std::panic::resume_unwind(Box::new("test"));
+    });
+    assert!(scan.join().is_err());
+
+    let window = DashboardTimeWindow::default();
+    let after = server.state.ensure_window_loaded(window, true);
+    assert_eq!(after.sessions.len(), 1);
+    assert!(!server.state.corpus.is_poisoned());
+    assert!(server.state.lock_corpus().generation() > old_generation);
+
+    // The same panic in the first scan: no window is loaded, and the page still shows "scanning".
+    server.state.run_first_scan(|| {
+        let state = &server.state;
+        let _corpus = state.lock_corpus();
+        if let Ok(mut windows) = state.windows.write() {
+            *windows = WindowViewStore::new(state.init_key, MAX_CACHED_WINDOWS);
+        }
+        state.transcript_ready.store(false, Ordering::Release);
+        std::panic::resume_unwind(Box::new("test"));
+    });
+    // A request for another window can repair the cache before the watcher looks at it.
+    drop(server.state.lock_corpus());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !server.state.transcript_ready.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "the watcher did not scan again");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!server.state.corpus.is_poisoned());
+    server.shutdown();
+    Ok(())
+}

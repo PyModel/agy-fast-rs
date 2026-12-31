@@ -100,10 +100,10 @@ fn d1_dropped_events_are_persisted_and_reported() -> TestResult {
         strict_dirs: vec![dir.clone()],
     };
 
-    // A regular file where the directory belongs makes every append fail.
+    // A regular file where the directory belongs makes every append fail. The events wait.
     fs::write(&dir, b"not a directory")?;
-    for _ in 0..3 {
-        enqueue_mcp_event(mcp_event("batch_search", &home), paths.clone());
+    for tool in ["batch_search", "read_slices", "run_checks"] {
+        enqueue_mcp_event(mcp_event(tool, &home), paths.clone());
     }
     flush_background(Duration::from_secs(10));
     fs::remove_file(&dir)?;
@@ -111,28 +111,43 @@ fn d1_dropped_events_are_persisted_and_reported() -> TestResult {
     flush_background(Duration::from_secs(10));
 
     let read = read_events(&paths);
-    assert_eq!(read.events.len(), 1, "only the event after recovery lands");
-    assert_eq!(read.events[0].tool, "apply_edits");
+    let tools: Vec<&str> = read.events.iter().map(|e| e.tool.as_str()).collect();
     assert_eq!(
-        read.events[0].dropped, 3,
-        "the next recorded event carries the 3 lost events"
+        tools,
+        ["batch_search", "read_slices", "run_checks", "apply_edits"],
+        "a store that comes back gets every event, in order"
     );
+    assert!(read.events.iter().all(|e| e.dropped == 0));
 
-    // Losses after the last recorded event: the server records one gap marker as it shuts down.
+    // A server that shuts down cannot wait any longer: these are lost, and the count is not.
     fs::rename(&dir, home.join("aside"))?;
     fs::write(&dir, b"not a directory")?;
     for _ in 0..2 {
         enqueue_mcp_event(mcp_event("read_slices", &home), paths.clone());
     }
-    flush_background(Duration::from_secs(10));
+    close_background(Duration::from_secs(10));
     fs::remove_file(&dir)?;
     fs::rename(home.join("aside"), &dir)?;
-    close_background(Duration::from_secs(10));
-
+    enqueue_mcp_event(mcp_event("quick_outline", &home), paths.clone());
+    flush_background(Duration::from_secs(10));
     let read = read_events(&paths);
-    assert_eq!(read.events.len(), 1, "a gap marker is not an event");
+    assert_eq!(read.events.len(), 5);
+    assert_eq!(
+        read.events[4].dropped, 2,
+        "the next one carries the 2 lost events"
+    );
+
+    // Losses after the last recorded event: the server records one gap marker as it shuts down.
+    for _ in 0..3 {
+        let mut unusable = mcp_event("read_slices", &home);
+        unusable.v = 0;
+        enqueue_mcp_event(unusable, paths.clone());
+    }
+    close_background(Duration::from_secs(10));
+    let read = read_events(&paths);
+    assert_eq!(read.events.len(), 5, "a gap marker is not an event");
     assert_eq!(read.gap_markers.len(), 1, "one marker at shutdown");
-    assert_eq!(read.gap_markers[0].dropped, 2);
+    assert_eq!(read.gap_markers[0].dropped, 3);
 
     let out = agy(&home)
         .env("AGY_FAST_TELEMETRY_DIR", &dir)
@@ -146,8 +161,8 @@ fn d1_dropped_events_are_persisted_and_reported() -> TestResult {
         summary["summary"]["droppedEvents"], 5,
         "summary reads drops from the store: {summary}"
     );
-    assert_eq!(summary["summary"]["calls"], 1, "markers are not calls");
-    assert_eq!(summary["summary"]["eventsTotal"], 1);
+    assert_eq!(summary["summary"]["calls"], 5, "markers are not calls");
+    assert_eq!(summary["summary"]["eventsTotal"], 5);
     Ok(())
 }
 

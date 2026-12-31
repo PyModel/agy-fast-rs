@@ -4,9 +4,10 @@
 
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -124,6 +125,8 @@ struct SharedDashboardState {
     initial_window: DashboardTimeWindow,
     init_key: WindowCacheKey,
     transcript_ready: AtomicBool,
+    /// The first scan panicked, so the watcher has to do it.
+    first_scan_failed: AtomicBool,
     transcript_version: AtomicU64,
     scan_progress: RwLock<ScanProgress>,
     notify_lock: Mutex<u64>,
@@ -134,6 +137,22 @@ struct SharedDashboardState {
 }
 
 impl SharedDashboardState {
+    /// The transcripts on disk are the source, so a cache that a panic left behind is built again.
+    fn lock_corpus(&self) -> MutexGuard<'_, TranscriptCorpusCache> {
+        self.corpus.lock().unwrap_or_else(|poisoned| {
+            let mut corpus = poisoned.into_inner();
+            *corpus = corpus.rebuilt();
+            self.corpus.clear_poison();
+            corpus
+        })
+    }
+
+    fn run_first_scan(&self, scan: impl FnOnce()) {
+        if catch_unwind(AssertUnwindSafe(scan)).is_err() {
+            self.first_scan_failed.store(true, Ordering::Release);
+        }
+    }
+
     fn bump_notify(&self) {
         if let Ok(mut seq) = self.notify_lock.lock() {
             *seq = seq.saturating_add(1);
@@ -197,7 +216,7 @@ impl SharedDashboardState {
         &self,
         window: DashboardTimeWindow,
         force_sync: bool,
-    ) -> Option<Arc<CachedWindowSnapshot>> {
+    ) -> Arc<CachedWindowSnapshot> {
         let key = WindowCacheKey::from_window(window);
         let already = self.windows.read().ok().and_then(|store| store.get(key));
         if let Some(pinned) = already
@@ -207,11 +226,9 @@ impl SharedDashboardState {
             pinned
                 .last_used
                 .store(self.next_access_seq(), Ordering::Relaxed);
-            return Some(pinned);
+            return pinned;
         }
-        let Ok(mut corpus) = self.corpus.lock() else {
-            return None;
-        };
+        let mut corpus = self.lock_corpus();
         // Re-check under lock to avoid duplicate scans from concurrent tabs.
         let prev_snap = self.windows.read().ok().and_then(|store| store.get(key));
         if !force_sync
@@ -221,7 +238,7 @@ impl SharedDashboardState {
             pinned
                 .last_used
                 .store(self.next_access_seq(), Ordering::Relaxed);
-            return Some(Arc::clone(pinned));
+            return Arc::clone(pinned);
         }
 
         let result = corpus.refresh_corpus(&self.transcript_roots, window, None);
@@ -248,7 +265,7 @@ impl SharedDashboardState {
         if should_bump_version {
             self.publish_transcript_version();
         }
-        Some(pinned)
+        pinned
     }
 
     fn build_snapshot(
@@ -274,7 +291,7 @@ impl SharedDashboardState {
             Some(cw) => cw.window != filter.window,
         };
         if needs_refresh {
-            cached_win = self.ensure_window_loaded(filter.window, false);
+            cached_win = Some(self.ensure_window_loaded(filter.window, false));
         }
 
         let telemetry_ms = self.telemetry_ms.lock().map_or(0.0, |g| *g);
@@ -353,7 +370,7 @@ impl SharedDashboardState {
                     .is_some_and(|cw| cw.window != filter.window)
             };
             let ensured = if needs_ensure {
-                self.ensure_window_loaded(filter.window, false)
+                Some(self.ensure_window_loaded(filter.window, false))
             } else {
                 None
             };
@@ -462,6 +479,7 @@ impl DashboardServer {
             initial_window: config.initial_window,
             init_key,
             transcript_ready: AtomicBool::new(false),
+            first_scan_failed: AtomicBool::new(false),
             transcript_version: AtomicU64::new(0),
             scan_progress: RwLock::new(ScanProgress {
                 phase: "scanning".to_owned(),
@@ -490,16 +508,16 @@ impl DashboardServer {
         let scan_handle = thread::Builder::new()
             .name("agy-fast-dash-scan".to_owned())
             .spawn(move || {
-                let win = scan_state.initial_window;
-                let cb_state = Arc::clone(&scan_state);
-                let cb = move |prog: ScanProgress| {
-                    if let Ok(mut g) = cb_state.scan_progress.write() {
-                        *g = prog;
-                    }
-                    cb_state.bump_notify();
-                };
-                let mut should_publish = false;
-                if let Ok(mut corpus) = scan_state.corpus.lock() {
+                scan_state.run_first_scan(|| {
+                    let win = scan_state.initial_window;
+                    let cb_state = Arc::clone(&scan_state);
+                    let cb = move |prog: ScanProgress| {
+                        if let Ok(mut g) = cb_state.scan_progress.write() {
+                            *g = prog;
+                        }
+                        cb_state.bump_notify();
+                    };
+                    let mut corpus = scan_state.lock_corpus();
                     let key = scan_state.init_key;
                     let already_loaded = scan_state
                         .windows
@@ -521,13 +539,11 @@ impl DashboardServer {
                         }
                     }
                     let was_ready = scan_state.transcript_ready.swap(true, Ordering::AcqRel);
-                    should_publish = !already_loaded || !was_ready;
-                } else if !scan_state.transcript_ready.swap(true, Ordering::AcqRel) {
-                    should_publish = true;
-                }
-                if should_publish {
-                    scan_state.publish_transcript_version();
-                }
+                    drop(corpus);
+                    if !already_loaded || !was_ready {
+                        scan_state.publish_transcript_version();
+                    }
+                });
             })
             .map_err(|err| format!("Failed to start transcript scan thread: {err}"))?;
 

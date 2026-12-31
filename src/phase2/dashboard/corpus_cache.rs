@@ -134,6 +134,15 @@ impl TranscriptCorpusCache {
         Self::default()
     }
 
+    /// An empty cache to use instead of this one, which a panic may have left half changed. The new
+    /// generation makes every window read its transcripts again.
+    pub(crate) fn rebuilt(&self) -> Self {
+        Self {
+            corpus_generation: self.corpus_generation.saturating_add(1),
+            ..Self::default()
+        }
+    }
+
     pub(crate) const fn generation(&self) -> u64 {
         self.corpus_generation
     }

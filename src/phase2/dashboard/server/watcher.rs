@@ -1,6 +1,7 @@
 //! Background watcher: polls telemetry stores and the shared transcript corpus cache,
 //! publishing changed window snapshots to the shared dashboard state.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::thread;
@@ -51,32 +52,56 @@ fn wait_for_next_tick(
     }
 }
 
+/// How long the transcripts rest after a panic. One that always panics must not cost a full scan on
+/// every poll.
+const REST_AFTER_PANIC: Duration = Duration::from_secs(60);
+
+/// What the watcher remembers between ticks.
+struct Watch {
+    sources: Vec<TelemetrySource>,
+    last_fp: Vec<StoreFingerprint>,
+    last_rediscover: Instant,
+    last_transcript: Instant,
+}
+
 pub(super) fn run_watcher_loop(
     state: &SharedDashboardState,
     interval: Duration,
-    mut last_fp: Vec<StoreFingerprint>,
+    last_fp: Vec<StoreFingerprint>,
 ) {
-    let mut sources = state.active_telemetry_sources();
-    let rediscover_every = interval.saturating_mul(REDISCOVER_EVERY_TICKS);
-    let transcript_every = interval.saturating_mul(TRANSCRIPT_POLL_EVERY_TICKS);
-    let mut last_rediscover = Instant::now();
-    let mut last_transcript = Instant::now();
-
+    let mut watch = Watch {
+        sources: state.active_telemetry_sources(),
+        last_fp,
+        last_rediscover: Instant::now(),
+        last_transcript: Instant::now(),
+    };
     while wait_for_next_tick(
         &state.notify_lock,
         &state.notify_cv,
         &state.shutdown,
         interval,
     ) {
-        if last_rediscover.elapsed() >= rediscover_every {
-            last_rediscover = Instant::now();
+        // Without this, one panic ends the live updates, and the page looks like an idle one.
+        if catch_unwind(AssertUnwindSafe(|| watch.tick(state, interval))).is_err() {
+            watch.last_transcript = Instant::now() + REST_AFTER_PANIC;
+        }
+    }
+}
+
+impl Watch {
+    /// Each step notes that it ran before it starts, so a panic does not repeat on every tick.
+    fn tick(&mut self, state: &SharedDashboardState, interval: Duration) {
+        let rediscover_every = interval.saturating_mul(REDISCOVER_EVERY_TICKS);
+        let transcript_every = interval.saturating_mul(TRANSCRIPT_POLL_EVERY_TICKS);
+        if self.last_rediscover.elapsed() >= rediscover_every {
+            self.last_rediscover = Instant::now();
             if state.sources_cfg.telemetry_sources.is_none() {
-                sources = state.active_telemetry_sources();
+                self.sources = state.active_telemetry_sources();
             }
         }
-        let fp = compute_telemetry_fingerprint(&sources);
-        if fp != last_fp {
-            last_fp = fp;
+        let fp = compute_telemetry_fingerprint(&self.sources);
+        if fp != self.last_fp {
+            self.last_fp = fp;
             let (stores, ms) = state.read_telemetry_now();
             if let Ok(mut g) = state.telemetry_stores.write() {
                 *g = stores;
@@ -88,9 +113,9 @@ pub(super) fn run_watcher_loop(
             state.bump_notify();
         }
 
-        if last_transcript.elapsed() >= transcript_every {
-            last_transcript = Instant::now();
-            let connections = ConnectionSummary::collect(sources.iter().map(|s| &s.paths));
+        if self.last_transcript.elapsed() >= transcript_every {
+            self.last_transcript = Instant::now();
+            let connections = ConnectionSummary::collect(self.sources.iter().map(|s| &s.paths));
             let changed = {
                 let mut previous = state
                     .connections
@@ -106,6 +131,9 @@ pub(super) fn run_watcher_loop(
             }
             if state.transcript_ready.load(Ordering::Acquire) {
                 poll_transcripts_once(state);
+            } else if state.first_scan_failed.load(Ordering::Acquire) {
+                // Nothing else would finish it: a request loads only the window that it shows.
+                state.ensure_window_loaded(state.initial_window, false);
             }
         }
     }
@@ -127,9 +155,7 @@ fn poll_transcripts_once(state: &SharedDashboardState) {
         .collect();
 
     let batch = {
-        let Ok(mut corpus) = state.corpus.lock() else {
-            return;
-        };
+        let mut corpus = state.lock_corpus();
         corpus.refresh_windows_batch(&state.transcript_roots, &query_windows, &system_now_ns)
     };
 
