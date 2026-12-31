@@ -5,7 +5,7 @@
 
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -68,24 +68,28 @@ impl Warning {
         }
     }
 
-    /// Tries a refused print once more, and lets a print that has begun finish before the process
-    /// ends, for at most `timeout`.
+    /// Lets a print that has begun finish before the process ends, for at most `timeout`. The system
+    /// can have refused the thread before, or refuse it during the wait, so this tries again after
+    /// both.
     pub(super) fn finish(&'static self, timeout: Duration) {
-        let is_due = *self.state() == State::Refused;
-        if is_due {
-            self.give();
+        let deadline = Instant::now() + timeout;
+        for _ in 0..2 {
+            let is_due = *self.state() == State::Refused;
+            if is_due {
+                self.give();
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            let is_printing = |state: &mut State| *state == State::Printing;
+            let _ = self
+                .printed
+                .wait_timeout_while(self.state(), left, is_printing);
         }
-        let is_printing = |state: &mut State| *state == State::Printing;
-        let _ = self
-            .printed
-            .wait_timeout_while(self.state(), timeout, is_printing);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::Instant;
 
     use super::*;
 
@@ -128,6 +132,27 @@ mod tests {
         LATER.finish(Duration::from_secs(20));
         assert_eq!(PRINTS.load(Ordering::Relaxed), 2);
         assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_refusal_while_the_end_waits_is_tried_again() {
+        static PRINTS: AtomicU32 = AtomicU32::new(0);
+        static WARNING: Warning = Warning::new(|| {
+            PRINTS.fetch_add(1, Ordering::Relaxed);
+        });
+        let (begun, has_begun) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                WARNING.give_with(|_| {
+                    assert!(begun.send(()).is_ok());
+                    thread::sleep(Duration::from_millis(100));
+                    false
+                });
+            });
+            assert!(has_begun.recv().is_ok());
+            WARNING.finish(Duration::from_secs(20));
+        });
+        assert_eq!(PRINTS.load(Ordering::Relaxed), 1);
     }
 
     #[test]
