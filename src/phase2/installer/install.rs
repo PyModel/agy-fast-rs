@@ -14,9 +14,10 @@ pub use super::bundle::assert_source_files_present;
 use super::install_swap::{StageReq, stage_and_swap};
 pub use super::update_cmd::run_update;
 use super::{
-    InstallerOptions, PLUGIN_NAME, agy_cli, bundle, config, doctor, is_strict_ancestor_path,
-    lstat_safe, native_binary_path, now_epoch_ms, path_exists, plugin_lock, recovery,
-    resolve_source_repo_root, rules, shims, to_compare_path, tool_profile_tools_or_default,
+    InstallerOptions, PLUGIN_NAME, agy_cli, bundle, config, doctor, is_same_entry,
+    is_strict_ancestor_path, lstat_safe, native_binary_path, now_epoch_ms, path_exists,
+    plugin_lock, recovery, resolve_source_repo_root, rules, shims, to_compare_path,
+    tool_profile_tools_or_default,
 };
 use crate::phase2::swap_utils::{
     backup_path_for, is_locked_err, parent_or_dot, rename_with_lock_retry,
@@ -231,7 +232,8 @@ pub(super) fn sync_isolated(
     iso: &agy_cli::IsolatedProfile,
 ) -> Result<(), String> {
     let dir = &iso.plugin_dir;
-    if to_compare_path(dir) == to_compare_path(primary) {
+    // Replacing the primary with a link to itself would delete the plugin.
+    if is_same_entry(dir, primary) {
         return Ok(());
     }
     plugin_lock::with_plugin_lock(held, dir, plugin_lock::Operation::Install, quiet, |lock| {

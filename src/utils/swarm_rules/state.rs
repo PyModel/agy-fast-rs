@@ -281,7 +281,24 @@ pub(super) fn commit_swarm_rules_sync(
         lock,
         path: cache_dir.join(SWARM_RULES_STATE_FILENAME),
     };
-    let state = load_state(&turn.path)?;
+    let mut state = load_state(&turn.path)?;
+    if previous.is_none() {
+        // The file that an earlier session created is gone. The next one there can be the file of
+        // an editor, and a cleanup must not delete it when this sync has to be taken back.
+        // It is saved at once, because this sync can also end without a change.
+        let key = path_compare_key(&gemini_path.to_string_lossy());
+        let mut has_old_claim = false;
+        for record in &mut state.entries {
+            if record.created_file && path_compare_key(&record.file_path) == key {
+                record.created_file = false;
+                has_old_claim = true;
+            }
+        }
+        if has_old_claim {
+            turn.save(&state)?;
+        }
+    }
+    let state = state;
     let target = git_target.map(|(dir, rel)| exclude_target(dir, rel));
     let exclude = target
         .as_ref()
@@ -617,6 +634,60 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert!(entries[0].is_exclude_only());
         assert!(acquire_swarm_rules_lock(&cache).is_some(), "released");
+        Ok(())
+    }
+
+    /// A session created the file, someone deleted it, and an editor writes a new one during the
+    /// next sync.
+    #[test]
+    fn swarm_rules_rollback_does_not_claim_the_file_that_replaced_a_created_one()
+    -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let cache = root.join("cache");
+        let path = root.join("GEMINI.md");
+        let missing = || std::io::Error::other("missing lock");
+        let rules = UpsertMarkedResult {
+            changed: true,
+            content: "rules\n".to_owned(),
+        };
+        let created = || {
+            load_state(&cache.join(SWARM_RULES_STATE_FILENAME))
+                .map(|state| Vec::from_iter(state.entries.iter().map(|entry| entry.created_file)))
+                .map_err(|()| std::io::Error::other("unreadable state"))
+        };
+        let lock = acquire_swarm_rules_lock(&cache).ok_or_else(missing)?;
+        let first = commit_swarm_rules_sync(lock, &cache, &path, None, &rules, None, || true);
+        assert!(first.is_ok());
+        assert_eq!(created()?, [true]);
+
+        fs::remove_file(&path)?;
+        let lock = acquire_swarm_rules_lock(&cache).ok_or_else(missing)?;
+        let second = commit_swarm_rules_sync(lock, &cache, &path, None, &rules, None, || {
+            fs::write(&path, "editor").is_ok()
+        });
+        assert!(second.is_err());
+        assert_eq!(fs::read_to_string(&path)?, "editor");
+        assert_eq!(created()?, [false]);
+
+        // The same when the sync stops before it changes anything.
+        fs::remove_file(&path)?;
+        let lock = acquire_swarm_rules_lock(&cache).ok_or_else(missing)?;
+        let third = commit_swarm_rules_sync(lock, &cache, &path, None, &rules, None, || true);
+        assert!(third.is_ok());
+        assert_eq!(created()?, [true]);
+        fs::remove_file(&path)?;
+        let git = root.join(".git");
+        fs::create_dir_all(git.join("info"))?;
+        fs::write(git.join("HEAD"), "ref: refs/heads/main\n")?;
+        let busy = lock_git_exclude(&git.join("info/exclude")).ok_or_else(missing)?;
+        let target = (git, "GEMINI.md".to_owned());
+        let lock = acquire_swarm_rules_lock(&cache).ok_or_else(missing)?;
+        let fourth =
+            commit_swarm_rules_sync(lock, &cache, &path, None, &rules, Some(&target), || true);
+        assert!(fourth.is_err());
+        assert_eq!(created()?, [false]);
+        drop(busy);
         Ok(())
     }
 

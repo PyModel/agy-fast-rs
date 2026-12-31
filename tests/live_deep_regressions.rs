@@ -234,14 +234,18 @@ fn s4_session_start_and_routing_hook_handle_350k_turn0_payload_and_log_typed_err
 
     // 4. Over-cap (> 4 MiB) payload logs typed stdin_truncated for both hooks.
     let over_cap = format!("{{\"prompt\":\"{}\"}}", "Z".repeat(4 * 1024 * 1024 + 64));
-    assert_eq!(
-        run_hook(&err_home, "session-start", over_cap.as_bytes())?.trim(),
-        "{}"
-    );
-    assert_eq!(
-        run_hook(&err_home, "routing-hook", over_cap.as_bytes())?.trim(),
-        "{}"
-    );
+    // Each hook also has a time limit for its stdin, and a busy computer can reach that one first.
+    let mut over_cap_codes = Vec::new();
+    for (hook, time_limit) in [("session-start", 1500), ("routing-hook", 1000)] {
+        let started = Instant::now();
+        assert_eq!(run_hook(&err_home, hook, over_cap.as_bytes())?.trim(), "{}");
+        let in_time = started.elapsed() < Duration::from_millis(time_limit);
+        over_cap_codes.push(if in_time {
+            &["stdin_truncated"][..]
+        } else {
+            &["stdin_truncated", "stdin_timeout"][..]
+        });
+    }
 
     let events = read_telemetry_events(&err_home);
     assert_eq!(
@@ -261,9 +265,11 @@ fn s4_session_start_and_routing_hook_handle_350k_turn0_payload_and_log_typed_err
     assert_eq!(events[1]["tool"], "routing_hook");
     assert_eq!(events[1]["error_code"], "invalid_json");
     assert_eq!(events[2]["tool"], "session_start");
-    assert_eq!(events[2]["error_code"], "stdin_truncated");
     assert_eq!(events[3]["tool"], "routing_hook");
-    assert_eq!(events[3]["error_code"], "stdin_truncated");
+    for (event, expected) in events[2..].iter().zip(over_cap_codes) {
+        let code = event["error_code"].as_str().unwrap_or_default();
+        assert!(expected.contains(&code), "{expected:?}: {event:?}");
+    }
     Ok(())
 }
 

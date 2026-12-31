@@ -292,6 +292,23 @@ pub fn canonicalize_entry_compare_path(p: &Path) -> String {
     )
 }
 
+/// Whether both paths name the same directory entry. A link is another entry than its target.
+///
+/// One entry can have several real paths, for example on macOS below `/System/Volumes/Data` or
+/// through a bind mount on Linux, so the text of the paths is not enough.
+#[must_use]
+pub(crate) fn is_same_entry(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    let has_same_id = {
+        use std::os::unix::fs::MetadataExt;
+        let id = |path: &Path| lstat_safe(path).map(|meta| (meta.dev(), meta.ino()));
+        id(a).is_some_and(|a| Some(a) == id(b))
+    };
+    #[cfg(not(unix))]
+    let has_same_id = false;
+    has_same_id || canonicalize_entry_compare_path(a) == canonicalize_entry_compare_path(b)
+}
+
 #[must_use]
 pub fn is_strict_ancestor_path(ancestor: &str, descendant: &str) -> bool {
     let rel = relative_path(Path::new(ancestor), Path::new(descendant));
@@ -526,5 +543,29 @@ mod tests {
         assert_eq!(quote_shell_arg("a b!c", false), "\"a b\"'!'\"c\"");
         assert_eq!(quote_shell_arg("a $b", false), "\"a \\$b\"");
         assert_eq!(quote_shell_arg("it's $b!", true), "'it''s $b!'");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_is_the_same_under_every_path_but_not_through_its_own_link()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::is_same_entry;
+        use std::fs;
+
+        let tmp = tempfile::tempdir()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let (plugin, link) = (root.join("agy-fast"), root.join("profile"));
+        fs::create_dir(&plugin)?;
+        std::os::unix::fs::symlink(&plugin, &link)?;
+        assert!(is_same_entry(&plugin, &plugin));
+        assert!(!is_same_entry(&plugin, &link), "a linked profile");
+        assert!(!is_same_entry(&plugin, &root));
+        assert!(!is_same_entry(&root.join("a"), &root.join("b")), "missing");
+        // A hard link stands for the second real path that a bind mount gives a directory.
+        let (file, second) = (root.join("file"), root.join("second"));
+        fs::write(&file, "x")?;
+        fs::hard_link(&file, &second)?;
+        assert!(is_same_entry(&file, &second));
+        Ok(())
     }
 }
