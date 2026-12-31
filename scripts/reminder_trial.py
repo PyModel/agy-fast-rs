@@ -25,6 +25,7 @@ ARMS = ("sent", "withheld")
 FAST_TOOLS = ("batch_search", "apply_edits", "read_slices", "quick_outline", "run_checks")
 FAST_SERVERS = ("fast", "agy-fast_fast", "agy-fast")
 FAST_PROGRAMS = ("agy-fast", "agy-fast-mcp", "agy-fast.exe", "agy-fast-mcp.exe")
+ENV_OPTIONS_WITH_VALUE = ("-u", "--unset", "-C", "--chdir")
 SERVER_KEYS = ("ServerName", "serverName", "server_name", "server", "mcpServer", "mcp_server")
 TOOL_KEYS = ("ToolName", "toolName", "tool_name", "name")
 FAILED = ("ERROR", "INVALID")
@@ -33,45 +34,57 @@ MIN_PER_ARM = 35
 SHUFFLES = 10_000
 
 
+def decoded(value, starts):
+    """Transcripts can hold a value as JSON inside a string, up to two times."""
+    for _ in range(2):
+        if not (isinstance(value, str) and value.lstrip().startswith(starts)):
+            break
+        try:
+            value = json.loads(value)
+        except ValueError:
+            break
+    return value
+
+
 def field(args, keys):
-    """The values under `keys`. Transcripts can hold a string as JSON inside a string."""
-    values = []
-    for key in keys:
-        value = args.get(key)
-        if isinstance(value, str) and value.lstrip().startswith('"'):
-            try:
-                value = json.loads(value)
-            except ValueError:
-                pass
-        if value is not None:
-            values.append(value)
-    return values
+    values = (decoded(args.get(key), '"') for key in keys)
+    return [value for value in values if value is not None]
 
 
 def runs_fast_cli(command):
     """Whether the shell runs `agy-fast --cli`, and does not only mention it."""
-    lexer = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=True)
+    # A backslash before a letter is a Windows path. The lexer would drop it.
+    command = re.sub(r"\\(?=\w)", "/", command.replace("\n", " ; "))
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
     try:
         words = list(lexer)
     except ValueError:
         return False
-    at_command = True
+    at_command, in_env, previous = True, False, ""
     for word, following in zip(words, [*words[1:], ""]):
+        name = PurePath(word).name
         if word and set(word) <= set("();<>|&"):
-            at_command = not set(word) & set("<>")
-        elif at_command and not re.match(r"[A-Za-z_]\w*=", word):
-            if PurePath(word).name in FAST_PROGRAMS and following == "--cli":
-                return True
+            at_command, in_env = not set(word) & set("<>"), False
+        elif not at_command or re.match(r"[A-Za-z_]\w*=", word):
+            pass
+        elif in_env and (word.startswith("-") or previous in ENV_OPTIONS_WITH_VALUE):
+            pass
+        elif name == "env":
+            in_env = True
+        elif name in FAST_PROGRAMS and following == "--cli":
+            return True
+        else:
             at_command = False
+        previous = word
     return False
 
 
 def is_fast(call):
     """The same identities as `src/utils/mcp_identity.rs`."""
     name = call.get("name") or ""
-    args = call.get("args")
+    args = decoded(call.get("args"), ("{", '"'))
     args = args if isinstance(args, dict) else {}
     if name == "run_command":
         return any(isinstance(c, str) and runs_fast_cli(c)

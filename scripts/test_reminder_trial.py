@@ -60,12 +60,23 @@ class IdentityTest(unittest.TestCase):
         self.assertFalse(call("call_mcp_tool", ServerName="linear", ToolName="ListIssues"))
         self.assertFalse(call("call_mcp_tool", ToolName="batch_search"))
         self.assertFalse(trial.is_fast({"name": "call_mcp_tool", "args": None}))
+        once = json.dumps(FAST["args"])
+        for args in (once, json.dumps(once)):
+            self.assertTrue(trial.is_fast({**FAST, "args": args}))
+        self.assertFalse(trial.is_fast({**FAST, "args": json.dumps(json.dumps(once))}))
+        self.assertFalse(trial.is_fast({**FAST, "args": "{broken"}))
 
     def test_shell_commands(self):
         for command, expected in {
             "agy-fast-mcp --cli search --text a": True,
             "cd x && A=1 /usr/local/bin/agy-fast --cli outline a.rs | head": True,
             "echo a\nagy-fast --cli check 'x'": True,
+            r"C:\Tools\agy-fast-mcp.exe --cli search --text a": True,
+            r"& 'C:\My Tools\agy-fast.exe' --cli search --text a": True,
+            "env A=1 agy-fast-mcp --cli search --text a": True,
+            "/usr/bin/env -i -u HOME -C /tmp agy-fast --cli search": True,
+            "env A=1 rg agy-fast --cli": False,
+            r'agy-fast --cli search --text "a \"b\""': True,
             "rg -- 'agy-fast.*--cli' docs": False,
             "rg agy-fast --cli": False,
             "echo 'run; agy-fast --cli search'": False,
