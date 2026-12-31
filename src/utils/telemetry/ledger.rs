@@ -59,21 +59,27 @@ impl Ledger {
         self.with_account(consent, |account| account.refused += 1);
     }
 
-    /// The refused events that are a loss, because the user allows telemetry. The writer thread
-    /// calls this.
-    pub(super) fn take_lost(&self) -> u64 {
+    /// Gives `report` the count of the refused events that are a loss, because the user allows
+    /// telemetry. They stay unsettled until it returns, so a process that ends before then still
+    /// warns. The writer thread calls this.
+    pub(super) fn settle_lost(&self, report: impl FnOnce(u64)) {
         let mut refused = Vec::new();
         self.accounts().retain_mut(|account| {
             if account.refused > 0 {
                 refused.push((
                     account.consent.clone(),
                     std::mem::take(&mut account.refused),
+                    Arc::clone(&account.ticket),
                 ));
             }
             account.has_open_tickets()
         });
-        let is_lost = |(consent, count): (Consent, u64)| consent.is_granted().then_some(count);
-        refused.into_iter().filter_map(is_lost).sum()
+        let lost = refused
+            .iter()
+            .filter(|(consent, ..)| consent.is_granted())
+            .map(|(_, count, _)| count)
+            .sum();
+        report(lost);
     }
 
     /// Whether an event that the user allows is not settled yet.
@@ -110,8 +116,12 @@ mod tests {
             ledger.refuse(consent);
         }
         assert!(ledger.has_unsettled());
-        assert_eq!(ledger.take_lost(), 2);
-        assert_eq!(ledger.take_lost(), 0);
+        ledger.settle_lost(|lost| {
+            assert_eq!(lost, 2);
+            assert!(ledger.has_unsettled(), "nobody was told yet");
+        });
+        assert!(!ledger.has_unsettled());
+        ledger.settle_lost(|lost| assert_eq!(lost, 0));
         assert!(!ledger.has_unsettled());
 
         let denied = ledger.open(&off);
@@ -120,11 +130,11 @@ mod tests {
         let second = ledger.open(&on);
         drop(first);
         assert!(ledger.has_unsettled(), "one is still on its way");
-        assert_eq!(ledger.take_lost(), 0);
+        ledger.settle_lost(|lost| assert_eq!(lost, 0));
         assert!(ledger.has_unsettled(), "the writer keeps open accounts");
         drop((second, denied));
         assert!(!ledger.has_unsettled());
-        ledger.take_lost();
+        ledger.settle_lost(|lost| assert_eq!(lost, 0));
         assert!(ledger.accounts().is_empty(), "no server is kept for good");
     }
 }

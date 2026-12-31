@@ -49,6 +49,30 @@ impl BackgroundWriter {
             Err(_) => false,
         }
     }
+
+    /// A full queue is retried until the deadline, so the writer can drain it and still receive
+    /// this. Returns whether the writer finished in time.
+    fn send_and_wait(
+        &self,
+        msg: impl FnOnce(mpsc::SyncSender<()>) -> WriterMsg,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+        let mut msg = msg(ack_tx);
+        loop {
+            match self.tx.try_send(msg) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Full(back)) if Instant::now() < deadline => {
+                    msg = back;
+                    thread::sleep(SEND_RETRY_INTERVAL);
+                }
+                Err(_) => return false,
+            }
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        ack_rx.recv_timeout(left).is_ok()
+    }
 }
 
 static BG_WRITER: OnceLock<BackgroundWriter> = OnceLock::new();
@@ -101,7 +125,7 @@ impl Worker {
                 Err(mpsc::RecvTimeoutError::Disconnected) => return ControlFlow::Break(()),
             }
         };
-        self.recorder.lose(LEDGER.take_lost());
+        LEDGER.settle_lost(|lost| self.recorder.lose(lost));
         match msg {
             WriterMsg::Connection(weak) => self.leases.track(weak),
             WriterMsg::Event(record) => self.recorder.record(record),
@@ -225,39 +249,25 @@ pub fn write_oneshot_event(event: &TelemetryEvent, paths: &TelemetryPaths) {
 
 /// Drain all queued background MCP telemetry events, waiting at most `timeout`.
 pub fn flush_background(timeout: Duration) {
-    send_and_wait(WriterMsg::Flush, timeout);
+    if let Some(writer) = BG_WRITER.get() {
+        writer.send_and_wait(WriterMsg::Flush, timeout);
+    }
 }
 
 /// Drain the queue before the process exits, waiting about `timeout` in all (a retry sleep and
 /// thread scheduling can add a little). Losses that no later event carried are written as one gap
 /// marker. When the time ends first, the process exits before the writer can tell the user.
 pub fn close_background(timeout: Duration) {
-    if !send_and_wait(WriterMsg::Close, timeout) && LEDGER.has_unsettled() {
+    if !settles_all(BG_WRITER.get(), &LEDGER, timeout) {
         report_loss_once();
     }
 }
 
-/// A full queue is retried until the deadline, so the writer can drain it and still receive this.
-/// Returns whether the writer finished in time.
-fn send_and_wait(msg: impl FnOnce(mpsc::SyncSender<()>) -> WriterMsg, timeout: Duration) -> bool {
-    let Some(writer) = BG_WRITER.get() else {
-        return true;
-    };
-    let deadline = Instant::now() + timeout;
-    let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
-    let mut msg = msg(ack_tx);
-    loop {
-        match writer.tx.try_send(msg) {
-            Ok(()) => break,
-            Err(mpsc::TrySendError::Full(back)) if Instant::now() < deadline => {
-                msg = back;
-                thread::sleep(SEND_RETRY_INTERVAL);
-            }
-            Err(_) => return false,
-        }
-    }
-    let left = deadline.saturating_duration_since(Instant::now());
-    ack_rx.recv_timeout(left).is_ok()
+/// Closes the writer. Without one, because the system refused the thread, only the ledger knows
+/// what was lost.
+fn settles_all(writer: Option<&BackgroundWriter>, ledger: &Ledger, timeout: Duration) -> bool {
+    writer.is_some_and(|writer| writer.send_and_wait(WriterMsg::Close, timeout))
+        || !ledger.has_unsettled()
 }
 
 /// Sum of [`TelemetryEvent::dropped`] over events and gap markers: what MCP servers failed to
@@ -309,6 +319,18 @@ fn the_writer_goes_on_after_a_panic() -> Result<(), Box<dyn std::error::Error>> 
     let stored: Vec<_> = stored.iter().collect();
     assert_eq!(stored, [("first".to_owned(), 0), ("next".to_owned(), 1)]);
     Ok(())
+}
+
+#[test]
+fn a_loss_without_a_writer_is_not_settled() {
+    let env = [("AGY_FAST_TELEMETRY".to_owned(), "0".to_owned())];
+    let opted_out = Consent::Saved(Some(Arc::new(env.into())));
+    let ledger = Ledger::new();
+    assert!(settles_all(None, &ledger, Duration::ZERO));
+    ledger.refuse(&opted_out);
+    assert!(settles_all(None, &ledger, Duration::ZERO));
+    ledger.refuse(&Consent::Granted);
+    assert!(!settles_all(None, &ledger, Duration::ZERO));
 }
 
 #[test]

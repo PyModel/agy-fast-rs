@@ -209,11 +209,14 @@ impl Recorder {
     /// marker records all losses that no event carried.
     pub(super) fn close(&mut self) {
         self.drain();
-        let unwritten = self.waiting.iter().filter(|r| r.is_call()).count();
+        // The user can have opted out during the last attempt.
+        let is_lost = |waiting: &&Record| waiting.is_call() && waiting.consent.is_granted();
+        let unwritten = self.waiting.iter().filter(is_lost).count();
+        self.lose(u64::try_from(unwritten).unwrap_or(u64::MAX));
+        // Only now, because the tickets of these events make a late exit warn.
         self.waiting.clear();
         self.retry_at = None;
         self.retry_wait = FIRST_RETRY;
-        self.lose(u64::try_from(unwritten).unwrap_or(u64::MAX));
 
         let Some(target) = &self.last_target else {
             return;
@@ -475,6 +478,35 @@ mod tests {
         recorder.record(call("b", "second"));
         assert_eq!(recorder.waiting.len(), MAX_WAITING);
         assert_eq!(recorder.lost, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn an_opt_out_during_the_last_attempt_is_no_loss() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let env = ["AGY_FAST_CACHE_DIR", "HOME", "USERPROFILE"];
+        let env = env.map(|key| (key.to_owned(), tmp.path().to_string_lossy().into_owned()));
+        let consent = Consent::Saved(Some(Arc::new(env.into())));
+        let config = tmp.path().join("config.json");
+        let is_closing = Arc::new(AtomicBool::new(false));
+        let closing = Arc::clone(&is_closing);
+        let (mut recorder, _) = recorder(move |_, _| {
+            if closing.load(Ordering::Relaxed) {
+                assert!(std::fs::write(&config, r#"{"telemetry":false}"#).is_ok());
+            }
+            Outcome::Refused
+        });
+        for name in ["a", "b"] {
+            recorder.record(Record {
+                consent: consent.clone(),
+                ..call(name, "s")
+            });
+        }
+        assert_eq!(recorder.waiting.len(), 2);
+        is_closing.store(true, Ordering::Relaxed);
+        recorder.close();
+        assert_eq!(recorder.lost, 0);
+        assert!(recorder.waiting.is_empty());
         Ok(())
     }
 
