@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -446,17 +447,19 @@ impl TranscriptCorpusCache {
                     mtime_ns,
                     file_id,
                 } => {
-                    if let Some(hit) = self.entries.get(path)
-                        && hit.matches_meta(*file_len, *mtime_ns, *file_id)
-                        && let Some(outcome) = hit.resolve_for_window(window, reuse_epoch)
+                    let matching_hit = self
+                        .entries
+                        .get(path)
+                        .filter(|hit| hit.matches_meta(*file_len, *mtime_ns, *file_id));
+                    if let Some(outcome) =
+                        matching_hit.and_then(|hit| hit.resolve_for_window(window, reuse_epoch))
                     {
                         files_cached += 1;
                         resolved[idx] = Some(outcome);
-                    } else if self.entries.get(path).is_some_and(|hit| {
-                        hit.is_settled() && hit.matches_meta(*file_len, *mtime_ns, *file_id)
-                    }) && let Some(inc) = self
-                        .incremental
-                        .get_settled_complete_touched(path, *file_len, *mtime_ns, *file_id)
+                    } else if matching_hit.is_some_and(CachedTranscriptEntry::is_settled)
+                        && let Some(inc) = self
+                            .incremental
+                            .get_settled_complete_touched(path, *file_len, *mtime_ns, *file_id)
                     {
                         in_memory_reanalyze.push((idx, path.clone(), file_str.clone(), inc));
                     } else {
@@ -642,36 +645,45 @@ impl TranscriptCorpusCache {
                                 self.incremental.put(path.clone(), st);
                             }
                             bytes_parsed = bytes_parsed.saturating_add(bytes_read);
-                            let prev_outcome = self
-                                .entries
-                                .get(&path)
-                                .and_then(|old| old.resolve_for_window_unchecked(window));
-                            let same = prev_outcome.as_ref() == Some(&parsed.outcome);
+                            resolved[idx] = Some(parsed.outcome.clone());
                             // Only preserve previously learned span/slices when actual opened-handle
                             // metadata matches AND the previous read was trustworthy (settled or
                             // same batch epoch), so a torn read or concurrent replacement is always
                             // isolated cleanly under the exact version the worker read.
-                            let can_merge = self.entries.get(&path).is_some_and(|old| {
-                                old.matches_meta(file_len, mtime_ns, file_id)
-                                    && old.can_trust(reuse_epoch)
-                            });
-                            any_cached_update |= !same;
                             // Bump corpus_generation whenever either this window's outcome changed
                             // OR the entry was replaced due to new file metadata / unsettled re-read,
                             // so sibling active windows re-check on the next watcher batch even if
                             // this window saw an identical outcome.
-                            if !same || !can_merge {
-                                self.corpus_generation = self.corpus_generation.saturating_add(1);
-                            }
-                            resolved[idx] = Some(parsed.outcome.clone());
-
-                            if can_merge && let Some(existing) = self.entries.get_mut(&path) {
-                                existing.record_parse(window, parsed, write_epoch);
-                            } else {
-                                let mut fresh =
-                                    CachedTranscriptEntry::new(file_len, mtime_ns, file_id);
-                                fresh.record_parse(window, parsed, write_epoch);
-                                self.entries.insert(path, fresh);
+                            match self.entries.entry(path) {
+                                Entry::Occupied(mut occ) => {
+                                    let old = occ.get_mut();
+                                    let same = old.resolve_for_window_unchecked(window).as_ref()
+                                        == Some(&parsed.outcome);
+                                    let can_merge = old.matches_meta(file_len, mtime_ns, file_id)
+                                        && old.can_trust(reuse_epoch);
+                                    any_cached_update |= !same;
+                                    if !same || !can_merge {
+                                        self.corpus_generation =
+                                            self.corpus_generation.saturating_add(1);
+                                    }
+                                    if can_merge {
+                                        old.record_parse(window, parsed, write_epoch);
+                                    } else {
+                                        let mut fresh =
+                                            CachedTranscriptEntry::new(file_len, mtime_ns, file_id);
+                                        fresh.record_parse(window, parsed, write_epoch);
+                                        *old = fresh;
+                                    }
+                                }
+                                Entry::Vacant(vac) => {
+                                    any_cached_update = true;
+                                    self.corpus_generation =
+                                        self.corpus_generation.saturating_add(1);
+                                    let mut fresh =
+                                        CachedTranscriptEntry::new(file_len, mtime_ns, file_id);
+                                    fresh.record_parse(window, parsed, write_epoch);
+                                    vac.insert(fresh);
+                                }
                             }
                         }
                         ParseSlot::Skipped {

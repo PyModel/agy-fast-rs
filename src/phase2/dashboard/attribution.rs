@@ -10,9 +10,8 @@ use crate::phase2::benchmark::{
     AGY_FAST_TOOL_ORDER, AnalyzedSession, BenchmarkMetrics, SessionBenchAccum, TurnTokenRecord,
 };
 use crate::phase2::telemetry::TelemetrySummary;
-use crate::utils::telemetry::{
-    ReasoningEffort, canonical_model_label, model_matches_filter, parse_model_id,
-};
+use crate::utils::telemetry::attribution::model_matches_canonical;
+use crate::utils::telemetry::{ReasoningEffort, canonical_model_label, parse_model_id};
 
 use super::ledger::{TokenAccum, insert_unique_str};
 
@@ -67,9 +66,10 @@ pub(super) fn insert_unique_cow<'a>(list: &mut Vec<Cow<'a, str>>, val: Cow<'a, s
 
 /// Build exact per-model (with parsed family/effort and per-tool `agy-fast` counts)
 /// and per-effort token breakdowns across `filtered_sessions`.
+/// `canonical_model_filter` must already be normalized via [`canonical_model_label`].
 pub(super) fn build_model_and_effort_breakdowns(
     filtered_sessions: &[&AnalyzedSession],
-    model_filter: Option<&str>,
+    canonical_model_filter: Option<&str>,
 ) -> (Vec<ModelTokenStats>, Vec<EffortTokenStats>) {
     let mut by_model_map: BTreeMap<Cow<'_, str>, AttributionAccum> = BTreeMap::new();
     let mut by_effort_map: BTreeMap<ReasoningEffort, AttributionAccum> = BTreeMap::new();
@@ -78,12 +78,11 @@ pub(super) fn build_model_and_effort_breakdowns(
         let mut seen_models: Vec<Cow<'_, str>> = Vec::new();
         let mut seen_efforts: Vec<&'static str> = Vec::new();
 
-        for t in s
-            .turns
-            .iter()
-            .filter(|t| model_filter.is_none_or(|m| model_matches_filter(&t.model, m)))
-        {
+        for t in &s.turns {
             let canon = canonical_model_label(&t.model);
+            if canonical_model_filter.is_some_and(|m| canon != m) {
+                continue;
+            }
             let effort = parse_model_id(&canon).effort;
             let first_model = insert_unique_cow(&mut seen_models, canon.clone());
             by_model_map
@@ -153,11 +152,12 @@ pub(super) fn build_model_and_effort_breakdowns(
 }
 
 /// Summarize mid-turn Orchestrator handoffs, cache-miss attribution, and top directed model transitions.
+/// `canonical_model_filter` must already be normalized via [`canonical_model_label`].
 pub(super) fn build_orchestrator_summary(
     filtered_sessions: &[&AnalyzedSession],
     bench_accs: &[&SessionBenchAccum],
     metrics: &BenchmarkMetrics,
-    model_filter: Option<&str>,
+    canonical_model_filter: Option<&str>,
 ) -> OrchestratorSummary {
     let mut sessions = 0u64;
     let mut cross_family_sessions = 0u64;
@@ -178,11 +178,9 @@ pub(super) fn build_orchestrator_summary(
             cross_family_switches =
                 cross_family_switches.saturating_add(bench.cross_family_mid_turn_switches);
 
-            for t in s
-                .turns
-                .iter()
-                .filter(|t| model_filter.is_none_or(|m| model_matches_filter(&t.model, m)))
-            {
+            for t in s.turns.iter().filter(|t| {
+                canonical_model_filter.is_none_or(|m| model_matches_canonical(&t.model, m))
+            }) {
                 let turn_tot = t
                     .input_tokens
                     .saturating_add(t.cache_read_tokens)
@@ -196,13 +194,14 @@ pub(super) fn build_orchestrator_summary(
         }
 
         for tr in &s.model_transitions {
-            if model_filter.is_some_and(|m| !model_matches_filter(&tr.to_model, m)) {
+            let to_canon = canonical_model_label(&tr.to_model);
+            if canonical_model_filter.is_some_and(|m| to_canon != m) {
                 continue;
             }
             let entry = transitions
                 .entry((
                     canonical_model_label(&tr.from_model).into_owned(),
-                    canonical_model_label(&tr.to_model).into_owned(),
+                    to_canon.into_owned(),
                 ))
                 .or_insert((0, 0, tr.cross_family));
             entry.0 = entry.0.saturating_add(tr.mid_turn_count);
@@ -292,10 +291,11 @@ fn primary_model_of(session: &AnalyzedSession) -> Cow<'_, str> {
 
 /// Join parent `invoke_subagent`/`swarm(add)` edges against child sessions in the window
 /// to verify actual model/effort inheritance and Orchestrator executor-step downgrades.
+/// `canonical_model_filter` must already be normalized via [`canonical_model_label`].
 pub(super) fn build_subagent_inheritance_summary<S: Borrow<AnalyzedSession>>(
     all_sessions: &[S],
     filtered_sessions: &[&AnalyzedSession],
-    model_filter: Option<&str>,
+    canonical_model_filter: Option<&str>,
 ) -> SubagentInheritanceSummary {
     // Reject ambiguous duplicate display IDs (`None`) instead of letting a later transcript
     // silently overwrite an earlier one and alter reported lineage on refresh.
@@ -308,6 +308,7 @@ pub(super) fn build_subagent_inheritance_summary<S: Borrow<AnalyzedSession>>(
             .and_modify(|slot| *slot = None)
             .or_insert(Some(s));
     }
+    let mut primary_model_cache: HashMap<&str, Cow<'_, str>> = HashMap::new();
 
     let mut total_spawns = 0u64;
     let mut linked_spawns = 0u64;
@@ -324,7 +325,7 @@ pub(super) fn build_subagent_inheritance_summary<S: Borrow<AnalyzedSession>>(
     for parent in filtered_sessions {
         for sp in &parent.spawns {
             let parent_active_canon = canonical_model_label(&sp.parent_active_model);
-            if model_filter.is_some_and(|m| parent_active_canon != canonical_model_label(m)) {
+            if canonical_model_filter.is_some_and(|m| parent_active_canon != m) {
                 continue;
             }
             total_spawns = total_spawns.saturating_add(1);
@@ -350,7 +351,10 @@ pub(super) fn build_subagent_inheritance_summary<S: Borrow<AnalyzedSession>>(
                 child_orchestrator_spawns = child_orchestrator_spawns.saturating_add(1);
             }
 
-            let child_primary_canon = primary_model_of(child);
+            let child_primary_canon = primary_model_cache
+                .entry(child.session_id.as_str())
+                .or_insert_with(|| primary_model_of(child))
+                .clone();
             let active_effort = parse_model_id(&parent_active_canon).effort;
             let child_effort = parse_model_id(&child_primary_canon).effort;
             let models_known = active_effort != ReasoningEffort::Unknown

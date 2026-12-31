@@ -6,12 +6,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use regex::Regex;
-
-use crate::utils::fs_utils::read_regular_file_nofollow_bounded;
+use crate::utils::fs_utils::{GITDIR_RE, read_regular_file_nofollow_bounded};
 
 mod chain;
 mod global;
@@ -29,9 +27,6 @@ pub(crate) const IGNORE_FILENAMES: [&str; 4] =
     [".gitignore", ".ignore", ".rgignore", ".antigravityignore"];
 const NON_GIT_IGNORE_FILENAMES: [&str; 3] = [".ignore", ".rgignore", ".antigravityignore"];
 const STACK_PATH_SEGS_CAP: usize = 16;
-
-static GITDIR_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?im)^gitdir:\s*(.+)$").ok());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SegmentCharToken {

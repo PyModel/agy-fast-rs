@@ -469,16 +469,25 @@ fn estimate_step_bytes(step: &TranscriptStep) -> usize {
         .saturating_add(media_bytes)
 }
 
-fn sha256_file_slice(file: &mut File, start: u64, len: usize) -> io::Result<[u8; 32]> {
-    file.seek(SeekFrom::Start(start))?;
-    let mut buf = vec![0u8; len];
-    file.read_exact(&mut buf)?;
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(&buf);
+    hasher.update(bytes);
     let digest = hasher.finalize();
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest);
-    Ok(out)
+    out
+}
+
+fn read_file_slice(file: &mut File, start: u64, len: usize) -> io::Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn sha256_file_slice(file: &mut File, start: u64, len: usize) -> io::Result<[u8; 32]> {
+    let buf = read_file_slice(file, start, len)?;
+    Ok(sha256_bytes(&buf))
 }
 
 fn compute_header_and_tail_hashes(
@@ -499,27 +508,152 @@ fn compute_header_and_tail_hashes(
     Ok((header_hash, tail_hash))
 }
 
+/// Verified prefix/tail slices read from disk so `parse_from_offset` can extend the 8 KiB
+/// fingerprint hashes in memory without re-seeking and re-reading the same bytes.
+struct VerifiedPrefixSlices {
+    head: Vec<u8>,
+    tail: Option<Vec<u8>>,
+}
+
 fn verify_prefix_and_tail(
     file: &mut File,
     offset: u64,
     expected_header: &[u8; 32],
     expected_tail: &[u8; 32],
-) -> io::Result<bool> {
+) -> io::Result<Option<VerifiedPrefixSlices>> {
     if offset == 0 {
-        return Ok(true);
+        return Ok(Some(VerifiedPrefixSlices {
+            head: Vec::new(),
+            tail: None,
+        }));
     }
     let head_len = usize::try_from(offset.min(FINGERPRINT_WINDOW_BYTES)).unwrap_or(0);
-    let actual_head = sha256_file_slice(file, 0, head_len)?;
-    if &actual_head != expected_header {
-        return Ok(false);
+    let head = read_file_slice(file, 0, head_len)?;
+    if &sha256_bytes(&head) != expected_header {
+        return Ok(None);
     }
     if offset <= FINGERPRINT_WINDOW_BYTES {
-        return Ok(true);
+        return Ok(Some(VerifiedPrefixSlices { head, tail: None }));
     }
     let tail_len = usize::try_from(FINGERPRINT_WINDOW_BYTES).unwrap_or(0);
     let tail_start = offset.saturating_sub(FINGERPRINT_WINDOW_BYTES);
-    let actual_tail = sha256_file_slice(file, tail_start, tail_len)?;
-    Ok(&actual_tail == expected_tail)
+    let tail = read_file_slice(file, tail_start, tail_len)?;
+    if &sha256_bytes(&tail) != expected_tail {
+        return Ok(None);
+    }
+    Ok(Some(VerifiedPrefixSlices {
+        head,
+        tail: Some(tail),
+    }))
+}
+
+/// Tracks the first `FINGERPRINT_WINDOW_BYTES` (header) and last `FINGERPRINT_WINDOW_BYTES` (tail)
+/// of committed bytes streamed by `parse_from_offset`, eliminating post-parse seek+read passes.
+struct FingerprintTracker {
+    window_len: usize,
+    track_header: bool,
+    header_hasher: Sha256,
+    header_len: usize,
+    tail_buf: Vec<u8>,
+    tail_start: usize,
+    tail_full: bool,
+    invalidated: bool,
+}
+
+impl FingerprintTracker {
+    fn new(track_header: bool, seed_head: Option<&[u8]>, seed_tail: Option<&[u8]>) -> Self {
+        let window_len = usize::try_from(FINGERPRINT_WINDOW_BYTES).unwrap_or(8 * 1024);
+        let mut header_hasher = Sha256::new();
+        let mut header_len = 0usize;
+        if track_header && let Some(head) = seed_head {
+            let take = head.len().min(window_len);
+            header_hasher.update(&head[..take]);
+            header_len = take;
+        }
+        let mut tracker = Self {
+            window_len,
+            track_header,
+            header_hasher,
+            header_len,
+            tail_buf: Vec::with_capacity(window_len),
+            tail_start: 0,
+            tail_full: false,
+            invalidated: false,
+        };
+        if let Some(tail) = seed_tail {
+            tracker.push_tail(tail);
+        }
+        tracker
+    }
+
+    fn push_tail(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() || self.window_len == 0 {
+            return;
+        }
+        let win = self.window_len;
+        if bytes.len() >= win {
+            self.tail_buf.clear();
+            self.tail_buf.extend_from_slice(&bytes[bytes.len() - win..]);
+            self.tail_start = 0;
+            self.tail_full = true;
+            return;
+        }
+        if !self.tail_full {
+            let space = win - self.tail_buf.len();
+            if bytes.len() <= space {
+                self.tail_buf.extend_from_slice(bytes);
+                if self.tail_buf.len() == win {
+                    self.tail_full = true;
+                }
+            } else {
+                self.tail_buf.extend_from_slice(&bytes[..space]);
+                self.tail_full = true;
+                let rem = &bytes[space..];
+                self.tail_buf[..rem.len()].copy_from_slice(rem);
+                self.tail_start = rem.len();
+            }
+            return;
+        }
+        let first = (win - self.tail_start).min(bytes.len());
+        self.tail_buf[self.tail_start..self.tail_start + first].copy_from_slice(&bytes[..first]);
+        let rest = bytes.len() - first;
+        if rest > 0 {
+            self.tail_buf[..rest].copy_from_slice(&bytes[first..]);
+            self.tail_start = rest;
+        } else {
+            self.tail_start = (self.tail_start + first) % win;
+        }
+    }
+
+    fn observe(&mut self, bytes: &[u8]) {
+        if self.invalidated {
+            return;
+        }
+        if self.track_header && self.header_len < self.window_len {
+            let take = (self.window_len - self.header_len).min(bytes.len());
+            self.header_hasher.update(&bytes[..take]);
+            self.header_len += take;
+        }
+        self.push_tail(bytes);
+    }
+
+    fn finish(self) -> (Option<[u8; 32]>, [u8; 32]) {
+        let header = self.track_header.then(|| {
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&self.header_hasher.finalize());
+            out
+        });
+        let mut th = Sha256::new();
+        if self.tail_full {
+            th.update(&self.tail_buf[self.tail_start..]);
+            th.update(&self.tail_buf[..self.tail_start]);
+        } else {
+            th.update(&self.tail_buf);
+        }
+        let mut tail = [0u8; 32];
+        tail.copy_from_slice(&th.finalize());
+        (header, tail)
+    }
 }
 
 /// Read lines from `start_offset` to EOF, updating `state` in place and returning bytes read.
@@ -528,6 +662,7 @@ fn parse_from_offset(
     start_offset: u64,
     state: &mut IncrementalFileState,
     window: TimeWindow,
+    prefix: Option<&VerifiedPrefixSlices>,
 ) -> io::Result<u64> {
     file.seek(SeekFrom::Start(start_offset))?;
     let mut reader = BufReader::with_capacity(TRANSCRIPT_READ_BUFFER_BYTES, file);
@@ -536,6 +671,17 @@ fn parse_from_offset(
     let mut total_read = 0u64;
     let mut committed = start_offset;
     state.trailing = None;
+
+    let prev_committed = state.committed_offset;
+    let track_header = prev_committed < FINGERPRINT_WINDOW_BYTES || state.header_hash == [0u8; 32];
+    let (seed_head, seed_tail) = match prefix {
+        Some(p) => (
+            Some(p.head.as_slice()),
+            Some(p.tail.as_deref().unwrap_or(p.head.as_slice())),
+        ),
+        None => (None, None),
+    };
+    let mut fp = FingerprintTracker::new(track_header, seed_head, seed_tail);
 
     loop {
         buf.clear();
@@ -551,6 +697,7 @@ fn parse_from_offset(
             total_read = total_read.saturating_add(drained);
             if found_newline {
                 committed = committed.saturating_add(chunk_u64).saturating_add(drained);
+                fp.invalidated = true;
                 state.apply_committed_line(None, window);
             } else {
                 state.set_trailing_line(None, window);
@@ -563,6 +710,9 @@ fn parse_from_offset(
         let maybe_str = std::str::from_utf8(&buf).ok();
         if complete_line {
             committed = committed.saturating_add(chunk_u64);
+            if !state.budget_exceeded {
+                fp.observe(&buf);
+            }
             state.apply_committed_line(maybe_str, window);
         } else {
             state.set_trailing_line(maybe_str, window);
@@ -570,13 +720,18 @@ fn parse_from_offset(
         }
     }
 
-    let prev_committed = state.committed_offset;
     state.committed_offset = committed;
     let inner_file = reader.into_inner();
     if !state.budget_exceeded
         && (committed != prev_committed || (committed > 0 && state.header_hash == [0u8; 32]))
     {
-        if prev_committed >= FINGERPRINT_WINDOW_BYTES && committed >= prev_committed {
+        if !fp.invalidated && (start_offset == 0 || prefix.is_some()) {
+            let (maybe_head, tail) = fp.finish();
+            if let Some(head) = maybe_head {
+                state.header_hash = head;
+            }
+            state.tail_hash = tail;
+        } else if prev_committed >= FINGERPRINT_WINDOW_BYTES && committed >= prev_committed {
             let tail_len = usize::try_from(FINGERPRINT_WINDOW_BYTES).unwrap_or(0);
             let tail_start = committed.saturating_sub(FINGERPRINT_WINDOW_BYTES);
             state.tail_hash = sha256_file_slice(inner_file, tail_start, tail_len)?;
@@ -707,7 +862,7 @@ pub(crate) fn load_or_update_transcript_file(
         && file_len >= prev_arc.file_len
         && file_len >= prev_arc.committed_offset
         && (file_len > prev_arc.file_len || (mtime_ns.is_some() && prev_arc.mtime_ns == mtime_ns))
-        && let Ok(true) = verify_prefix_and_tail(
+        && let Ok(Some(verified_prefix)) = verify_prefix_and_tail(
             &mut handle,
             prev_arc.committed_offset,
             &prev_arc.header_hash,
@@ -716,7 +871,13 @@ pub(crate) fn load_or_update_transcript_file(
     {
         let mut prev = Arc::try_unwrap(prev_arc).unwrap_or_else(|arc| (*arc).clone());
         let start = prev.committed_offset;
-        return match parse_from_offset(&mut handle, start, &mut prev, window) {
+        return match parse_from_offset(
+            &mut handle,
+            start,
+            &mut prev,
+            window,
+            Some(&verified_prefix),
+        ) {
             Ok(bytes_read) => {
                 let actual_len = start.saturating_add(bytes_read);
                 prev.file_len = actual_len;
@@ -785,7 +946,7 @@ pub(crate) fn load_or_update_transcript_file(
     // Full byte-0 parse for an active transcript (sheds out-of-window steps mid-stream if
     // estimated memory ever crosses `MAX_ENTRY_ESTIMATED_BYTES`).
     let mut fresh = IncrementalFileState::empty(file_id);
-    match parse_from_offset(&mut handle, 0, &mut fresh, window) {
+    match parse_from_offset(&mut handle, 0, &mut fresh, window, None) {
         Ok(bytes_read) => {
             fresh.file_len = bytes_read;
             fresh.mtime_ns = mtime_ns;

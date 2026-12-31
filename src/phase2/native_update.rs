@@ -2,12 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use super::installer::{
     NATIVE_BIN_NAME, TOOL_PROFILE_FULL, agy_cli, bundle, lstat_safe, mcp_config, rules,
@@ -385,7 +384,13 @@ pub(crate) fn apply_native_release_update(
         ctx.slug,
         percent_encode_component(&ctx.remote.git_ref)
     );
-    let dl = ctx.client.get_bytes(
+    fs::create_dir_all(ctx.staging_dir)
+        .map_err(|e| format!("Failed to create staging dir: {e}"))?;
+    let mut tmp_arc = tempfile::Builder::new()
+        .prefix(".agy-archive-")
+        .tempfile_in(ctx.staging_dir)
+        .map_err(|e| format!("Failed to create temporary archive file: {e}"))?;
+    let (status, actual_sha) = ctx.client.download_to_writer(
         &url,
         &[
             ("Accept", "application/octet-stream"),
@@ -393,24 +398,27 @@ pub(crate) fn apply_native_release_update(
         ],
         ctx.timeout_ms.max(60_000),
         MAX_NATIVE_ARCHIVE_BYTES,
+        tmp_arc.as_file_mut(),
     )?;
-    if !(200..300).contains(&dl.status) {
+    if !(200..300).contains(&status) {
         return Err(format!(
-            "Failed to download native release archive '{arc_name}' (HTTP {})",
-            dl.status
+            "Failed to download native release archive '{arc_name}' (HTTP {status})"
         ));
     }
-    let actual_sha = hex::encode(Sha256::digest(&dl.body));
+    tmp_arc
+        .as_file_mut()
+        .flush()
+        .map_err(|e| format!("Failed to flush staged archive: {e}"))?;
     if !constant_time_eq(actual_sha.as_bytes(), exp_sha.as_bytes()) {
         return Err(format!(
             "Security check failed: SHA-256 mismatch for '{arc_name}' (expected {exp_sha}, got {actual_sha})."
         ));
     }
 
-    fs::create_dir_all(ctx.staging_dir)
-        .map_err(|e| format!("Failed to create staging dir: {e}"))?;
     let arc_path = ctx.staging_dir.join(&arc_name);
-    fs::write(&arc_path, &dl.body).map_err(|e| format!("Failed to write staged archive: {e}"))?;
+    tmp_arc
+        .persist(&arc_path)
+        .map_err(|e| format!("Failed to write staged archive: {}", e.error))?;
     let ext_dir = ctx.staging_dir.join("extracted");
     extract_archive(&arc_path, &arc_name, &ext_dir, ctx.timeout_ms, ctx.env)?;
     let canon_ext = fs::canonicalize(&ext_dir)

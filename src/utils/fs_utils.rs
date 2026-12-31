@@ -57,6 +57,10 @@ pub const DEFAULT_IGNORE_DIR_LIST: &[&str] = &[
 pub static DEFAULT_IGNORE_DIRS: LazyLock<HashSet<&'static str>> =
     LazyLock::new(|| DEFAULT_IGNORE_DIR_LIST.iter().copied().collect());
 
+/// Matches the `gitdir: <path>` directive inside a Git worktree or submodule `.git` file.
+pub(crate) static GITDIR_RE: LazyLock<Option<regex::Regex>> =
+    LazyLock::new(|| regex::Regex::new(r"(?im)^gitdir:\s*(.+)$").ok());
+
 #[must_use]
 pub fn home_dir() -> Option<PathBuf> {
     let raw = if cfg!(windows) {
@@ -543,74 +547,8 @@ fn decode_utf16_payload(payload: &[u8], bom: Utf16Bom, label: &str) -> Result<St
     Ok(out)
 }
 
-pub fn decode_text_buffer(
-    buf: &[u8],
-    options: &DecodeTextBufferOptions<'_>,
-) -> Result<DecodedTextBuffer, String> {
-    let label = options.file_path.unwrap_or("<buffer>");
-    let utf16_bom = detect_utf16_bom(buf);
-    if let Some(bom) = utf16_bom
-        && !options.decode_utf16
-    {
-        return Err(format!(
-            "UTF-16 encoded file is not supported (convert to UTF-8 first): {label} [{}]",
-            bom.label()
-        ));
-    }
-    if utf16_bom.is_none() && is_likely_binary(buf) {
-        return Err(format!("Binary file cannot be read as text: {label}"));
-    }
-    if let Some(bom) = utf16_bom {
-        let content = decode_utf16_payload(buf.get(2..).unwrap_or(&[]), bom, label)?;
-        return Ok(DecodedTextBuffer {
-            content,
-            encoding: match bom {
-                Utf16Bom::Le => TextFileEncoding::Utf16Le,
-                Utf16Bom::Be => TextFileEncoding::Utf16Be,
-            },
-            has_bom: false,
-        });
-    }
-
-    let has_bom = has_utf8_bom(buf);
-    let payload = if has_bom {
-        buf.get(3..).unwrap_or(&[])
-    } else {
-        buf
-    };
-    if let Ok(text) = std::str::from_utf8(payload) {
-        return Ok(DecodedTextBuffer {
-            content: text.to_string(),
-            encoding: TextFileEncoding::Utf8,
-            has_bom,
-        });
-    }
-
-    if !options.allow_legacy_encoding {
-        if try_decode_gb18030_buffer(buf).is_some() {
-            return Err(format!(
-                "File is not valid UTF-8 (detected gb18030 / legacy encoding; convert to UTF-8 first): {label}"
-            ));
-        }
-        return Err(format!(
-            "File is not valid UTF-8 (convert to UTF-8 first): {label}"
-        ));
-    }
-
-    if let Some(decoded) = try_decode_gb18030_buffer(buf) {
-        return Ok(DecodedTextBuffer {
-            content: decoded,
-            encoding: TextFileEncoding::Gb18030,
-            has_bom: false,
-        });
-    }
-    Err(format!(
-        "File is not valid UTF-8 or gb18030 (cannot decode legacy/corrupt bytes): {label}"
-    ))
-}
-
-fn decode_text_vec(
-    mut buf: Vec<u8>,
+fn decode_text_cow(
+    buf: std::borrow::Cow<'_, [u8]>,
     options: &DecodeTextBufferOptions<'_>,
 ) -> Result<DecodedTextBuffer, String> {
     let label = options.file_path.unwrap_or("<buffer>");
@@ -639,32 +577,52 @@ fn decode_text_vec(
     }
 
     let has_bom = has_utf8_bom(&buf);
-    if !has_bom {
-        match String::from_utf8(buf) {
-            Ok(content) => {
+    let buf = match buf {
+        std::borrow::Cow::Borrowed(slice) => {
+            let payload = if has_bom {
+                slice.get(3..).unwrap_or(&[])
+            } else {
+                slice
+            };
+            if let Ok(text) = std::str::from_utf8(payload) {
                 return Ok(DecodedTextBuffer {
-                    content,
+                    content: text.to_string(),
                     encoding: TextFileEncoding::Utf8,
-                    has_bom: false,
+                    has_bom,
                 });
             }
-            Err(err) => {
-                buf = err.into_bytes();
+            std::borrow::Cow::Borrowed(slice)
+        }
+        std::borrow::Cow::Owned(mut owned) => {
+            if !has_bom {
+                match String::from_utf8(owned) {
+                    Ok(content) => {
+                        return Ok(DecodedTextBuffer {
+                            content,
+                            encoding: TextFileEncoding::Utf8,
+                            has_bom: false,
+                        });
+                    }
+                    Err(err) => {
+                        owned = err.into_bytes();
+                    }
+                }
+            } else if std::str::from_utf8(owned.get(3..).unwrap_or(&[])).is_ok() {
+                owned.drain(..3);
+                if let Ok(content) = String::from_utf8(owned) {
+                    return Ok(DecodedTextBuffer {
+                        content,
+                        encoding: TextFileEncoding::Utf8,
+                        has_bom: true,
+                    });
+                }
+                return Err(format!(
+                    "File is not valid UTF-8 (convert to UTF-8 first): {label}"
+                ));
             }
+            std::borrow::Cow::Owned(owned)
         }
-    } else if std::str::from_utf8(buf.get(3..).unwrap_or(&[])).is_ok() {
-        buf.drain(..3);
-        if let Ok(content) = String::from_utf8(buf) {
-            return Ok(DecodedTextBuffer {
-                content,
-                encoding: TextFileEncoding::Utf8,
-                has_bom: true,
-            });
-        }
-        return Err(format!(
-            "File is not valid UTF-8 (convert to UTF-8 first): {label}"
-        ));
-    }
+    };
 
     if !options.allow_legacy_encoding {
         if try_decode_gb18030_buffer(&buf).is_some() {
@@ -687,6 +645,20 @@ fn decode_text_vec(
     Err(format!(
         "File is not valid UTF-8 or gb18030 (cannot decode legacy/corrupt bytes): {label}"
     ))
+}
+
+pub fn decode_text_buffer(
+    buf: &[u8],
+    options: &DecodeTextBufferOptions<'_>,
+) -> Result<DecodedTextBuffer, String> {
+    decode_text_cow(std::borrow::Cow::Borrowed(buf), options)
+}
+
+fn decode_text_vec(
+    buf: Vec<u8>,
+    options: &DecodeTextBufferOptions<'_>,
+) -> Result<DecodedTextBuffer, String> {
+    decode_text_cow(std::borrow::Cow::Owned(buf), options)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

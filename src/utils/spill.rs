@@ -208,8 +208,10 @@ pub struct CappedSpillPayload {
     pub capped: bool,
 }
 
-#[must_use]
-pub fn cap_spill_content(raw_content: &str, max_bytes: usize) -> CappedSpillPayload {
+fn cap_spill_cow(
+    raw_content: Cow<'_, str>,
+    max_bytes: usize,
+) -> (Cow<'_, str>, usize, usize, bool) {
     let limit = if max_bytes == 0 {
         SPILL_MAX_FILE_BYTES
     } else {
@@ -217,34 +219,31 @@ pub fn cap_spill_content(raw_content: &str, max_bytes: usize) -> CappedSpillPayl
     };
     let original_bytes = raw_content.len();
     if original_bytes <= limit {
-        return CappedSpillPayload {
-            payload: raw_content.to_string(),
-            bytes: original_bytes,
-            original_bytes,
-            capped: false,
-        };
+        return (raw_content, original_bytes, original_bytes, false);
     }
     let limit_label = format_spill_byte_size(limit);
     let cap_note =
         format!("\n... [spill capped at {limit_label}; original {original_bytes} bytes]\n");
     if limit <= cap_note.len() {
-        let sliced = slice_utf8_bytes(raw_content, limit).to_string();
+        let sliced = slice_utf8_bytes(&raw_content, limit).to_string();
         let bytes = sliced.len();
-        return CappedSpillPayload {
-            payload: sliced,
-            bytes,
-            original_bytes,
-            capped: true,
-        };
+        return (Cow::Owned(sliced), bytes, original_bytes, true);
     }
-    let sliced = slice_utf8_bytes(raw_content, limit - cap_note.len());
+    let sliced = slice_utf8_bytes(&raw_content, limit - cap_note.len());
     let payload = format!("{sliced}{cap_note}");
     let bytes = payload.len();
+    (Cow::Owned(payload), bytes, original_bytes, true)
+}
+
+#[must_use]
+pub fn cap_spill_content(raw_content: &str, max_bytes: usize) -> CappedSpillPayload {
+    let (payload, bytes, original_bytes, capped) =
+        cap_spill_cow(Cow::Borrowed(raw_content), max_bytes);
     CappedSpillPayload {
-        payload,
+        payload: payload.into_owned(),
         bytes,
         original_bytes,
-        capped: true,
+        capped,
     }
 }
 
@@ -262,8 +261,10 @@ fn build_spill_filename(tool: SpillToolName, ts_ms: u64, rand_hex: &str) -> Stri
     format!("spill-{ts_ms}-{}-{rand_hex}.txt", tool.as_str())
 }
 
-fn ensure_safe_spill_dir(paths: &ResolvedSpillPaths) -> Option<PathBuf> {
-    let real_spill = create_strict_dir_0700(&paths.spill_dir, &paths.strict_dirs)?;
+fn verify_safe_spill_dir_common(
+    paths: &ResolvedSpillPaths,
+    real_spill: PathBuf,
+) -> Option<PathBuf> {
     if !verify_real_dir_owned(&real_spill) {
         return None;
     }
@@ -285,31 +286,18 @@ fn ensure_safe_spill_dir(paths: &ResolvedSpillPaths) -> Option<PathBuf> {
     Some(real_spill)
 }
 
+fn ensure_safe_spill_dir(paths: &ResolvedSpillPaths) -> Option<PathBuf> {
+    let real_spill = create_strict_dir_0700(&paths.spill_dir, &paths.strict_dirs)?;
+    verify_safe_spill_dir_common(paths, real_spill)
+}
+
 fn verify_existing_safe_spill_dir(paths: &ResolvedSpillPaths) -> Option<PathBuf> {
     let meta = std::fs::symlink_metadata(&paths.spill_dir).ok()?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return None;
     }
     let real_spill = std::fs::canonicalize(&paths.spill_dir).ok()?;
-    if !verify_real_dir_owned(&real_spill) {
-        return None;
-    }
-    for d in &paths.strict_dirs {
-        if !verify_real_dir_owned(d) {
-            return None;
-        }
-    }
-    if !paths.custom_spill_dir {
-        if real_spill.file_name() != Some(std::ffi::OsStr::new("spills")) {
-            return None;
-        }
-        let real_cache = std::fs::canonicalize(&paths.cache_dir).ok()?;
-        if !verify_real_dir_owned(&real_cache) || real_spill.parent() != Some(real_cache.as_path())
-        {
-            return None;
-        }
-    }
-    Some(real_spill)
+    verify_safe_spill_dir_common(paths, real_spill)
 }
 
 fn spill_filename_tool(name: &str) -> Option<&str> {
@@ -600,7 +588,14 @@ pub fn reserve_spill(options: &ReserveSpillOptions<'_>) -> Option<SpillReservati
     }
     let paths = resolve_spill_paths(options.env)?;
     let scrubbed = scrub_spill_secrets(options.raw_content);
-    let capped = cap_spill_content(&scrubbed, SPILL_MAX_FILE_BYTES);
+    let (payload, bytes, original_bytes, capped_flag) =
+        cap_spill_cow(scrubbed, SPILL_MAX_FILE_BYTES);
+    let capped = CappedSpillPayload {
+        payload: payload.into_owned(),
+        bytes,
+        original_bytes,
+        capped: capped_flag,
+    };
     let now_ms = options.now_ms.unwrap_or_else(now_epoch_ms);
     let initial_hex = random_hex_12();
     let cand_name = build_spill_filename(options.tool, now_ms, &initial_hex);
@@ -684,11 +679,12 @@ pub fn write_spill_file(
     let paths = resolve_spill_paths(env)?;
     let real_spill_dir = ensure_safe_spill_dir(&paths)?;
     let scrubbed = scrub_spill_secrets(raw_content);
-    let capped = cap_spill_content(&scrubbed, max_file_bytes.unwrap_or(SPILL_MAX_FILE_BYTES));
+    let (payload, bytes, original_bytes, capped) =
+        cap_spill_cow(scrubbed, max_file_bytes.unwrap_or(SPILL_MAX_FILE_BYTES));
     let now_ms = now_epoch_ms();
     let initial_hex = random_hex_12();
     let written_name =
-        write_exclusive_spill(&real_spill_dir, tool, now_ms, &initial_hex, &capped.payload)?;
+        write_exclusive_spill(&real_spill_dir, tool, now_ms, &initial_hex, &payload)?;
     rotate_spill_files(
         &real_spill_dir,
         &written_name,
@@ -697,18 +693,13 @@ pub fn write_spill_file(
         SPILL_TTL_MS,
     );
     let file_path = paths.spill_dir.join(&written_name);
-    let footer = format_spill_footer_with_cap(
-        &file_path,
-        capped.bytes,
-        capped.original_bytes,
-        capped.capped,
-    );
+    let footer = format_spill_footer_with_cap(&file_path, bytes, original_bytes, capped);
     Some(WriteSpillResult {
         file_path,
         file_name: written_name,
-        bytes: capped.bytes,
-        original_bytes: capped.original_bytes,
-        capped: capped.capped,
+        bytes,
+        original_bytes,
+        capped,
         footer,
     })
 }

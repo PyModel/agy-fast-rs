@@ -24,6 +24,7 @@ pub use decisions::{
     TelemetryDecisionContext, evaluate_telemetry_decisions,
     evaluate_telemetry_decisions_with_context,
 };
+pub(crate) use sources::merge_source_events_cow;
 pub use sources::{
     SourceEvents, SourceSummary, TelemetrySource, discover_telemetry_sources, merge_source_events,
     read_all_sources, summarize_sources,
@@ -295,24 +296,45 @@ const CORRUPTED_ARGS_QUIET_CALLS: usize = 100;
 /// The host corrupts nested arguments of every tool in the same way, so only the time limits of
 /// `filter` apply. Otherwise a view of one tool would hide corruption in another one.
 fn corrupted_args_quiet_until(events: &[TelemetryEvent], filter: &TelemetryFilter) -> Option<u64> {
-    let window = TelemetryFilter {
-        since_ms: filter.since_ms,
-        until_ms: filter.until_ms,
-        ..TelemetryFilter::default()
+    let in_window = |ev: &TelemetryEvent| {
+        filter.since_ms.is_none_or(|since| ev.ts_ms >= since)
+            && filter.until_ms.is_none_or(|until| ev.ts_ms <= until)
     };
-    let in_window = || events.iter().filter(|ev| window.matches(ev));
-    let last_corrupted_ms = in_window()
-        .filter(|ev| ev.error_code.as_deref() == Some("corrupted_host_args"))
-        .map(|ev| ev.ts_ms)
-        .max();
-    let good_calls: Vec<u64> = in_window()
-        .filter(|ev| ev.ok && ev.surface == TelemetrySurface::Mcp)
-        .map(|ev| ev.ts_ms)
-        .filter(|ts| last_corrupted_ms.is_none_or(|bad| *ts > bad))
-        .collect();
-    let first = good_calls.iter().copied().min()?;
-    let last = good_calls.iter().copied().max()?;
-    (good_calls.len() >= CORRUPTED_ARGS_QUIET_CALLS
+    let mut last_corrupted_ms: Option<u64> = None;
+    let mut all_good_count = 0usize;
+    let mut all_first: Option<u64> = None;
+    let mut all_last: Option<u64> = None;
+    for ev in events {
+        if !in_window(ev) {
+            continue;
+        }
+        if ev.error_code.as_deref() == Some("corrupted_host_args") {
+            last_corrupted_ms = Some(last_corrupted_ms.map_or(ev.ts_ms, |m| m.max(ev.ts_ms)));
+        }
+        if ev.ok && ev.surface == TelemetrySurface::Mcp {
+            all_good_count += 1;
+            all_first = Some(all_first.map_or(ev.ts_ms, |m| m.min(ev.ts_ms)));
+            all_last = Some(all_last.map_or(ev.ts_ms, |m| m.max(ev.ts_ms)));
+        }
+    }
+
+    let (good_count, first, last) = if let Some(bad) = last_corrupted_ms {
+        let mut count = 0usize;
+        let mut min_ts: Option<u64> = None;
+        let mut max_ts: Option<u64> = None;
+        for ev in events {
+            if in_window(ev) && ev.ok && ev.surface == TelemetrySurface::Mcp && ev.ts_ms > bad {
+                count += 1;
+                min_ts = Some(min_ts.map_or(ev.ts_ms, |m| m.min(ev.ts_ms)));
+                max_ts = Some(max_ts.map_or(ev.ts_ms, |m| m.max(ev.ts_ms)));
+            }
+        }
+        (count, min_ts?, max_ts?)
+    } else {
+        (all_good_count, all_first?, all_last?)
+    };
+
+    (good_count >= CORRUPTED_ARGS_QUIET_CALLS
         && last.saturating_sub(last_corrupted_ms.unwrap_or(first)) >= CORRUPTED_ARGS_QUIET_MS)
         .then_some(last)
 }

@@ -2,16 +2,20 @@
 //! backup verification for `install`.
 
 use std::fs;
+use std::io;
 use std::path::Path;
 
 use super::super::updater;
 use super::install::{
-    assert_removable_target_with_mode, backup_path_for, is_locked_err, map_fs_err, parent_or_dot,
-    remove_target_path, rename_with_lock_retry, rules_to_keep, source_copy_error,
+    assert_removable_target_with_mode, map_fs_err, remove_target_path, rules_to_keep,
+    source_copy_error,
 };
 use super::{
     PLUGIN_NAME, agy_cli, bundle, config, doctor, is_executable_file, lstat_safe, mcp_config,
     native_binary_path, path_exists, rules,
+};
+use crate::phase2::swap_utils::{
+    backup_path_for, is_locked_err, parent_or_dot, rename_with_lock_retry,
 };
 
 pub(super) struct StageReq<'a> {
@@ -91,11 +95,48 @@ fn preserve_staged_rules_on_agy_error(
     }
 }
 
+fn read_chunk(file: &mut fs::File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let Some(dst) = buf.get_mut(filled..) else {
+            break;
+        };
+        let n = crate::phase2::swap_utils::read_retry_eintr(file, dst)?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
+
 fn same_file_bytes(a: &Path, b: &Path) -> bool {
-    fs::read(a)
-        .ok()
-        .zip(fs::read(b).ok())
-        .is_some_and(|(x, y)| x == y)
+    const CHUNK_BYTES: usize = 8 * 1024;
+    let (Ok(mut fa), Ok(mut fb)) = (fs::File::open(a), fs::File::open(b)) else {
+        return false;
+    };
+    let (Ok(ma), Ok(mb)) = (fa.metadata(), fb.metadata()) else {
+        return false;
+    };
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return false;
+    }
+    let mut buf_a = [0u8; CHUNK_BYTES];
+    let mut buf_b = [0u8; CHUNK_BYTES];
+    loop {
+        let Ok(n_a) = read_chunk(&mut fa, &mut buf_a) else {
+            return false;
+        };
+        let Ok(n_b) = read_chunk(&mut fb, &mut buf_b) else {
+            return false;
+        };
+        if n_a != n_b || buf_a[..n_a] != buf_b[..n_b] {
+            return false;
+        }
+        if n_a == 0 {
+            return true;
+        }
+    }
 }
 
 fn verify_agy_materialized(stage: &Path, dst: &Path, restored: &[String]) -> bool {
@@ -333,7 +374,44 @@ pub(super) fn stage_and_swap(
 mod tests {
     use std::fs;
 
-    use super::{StageReq, bundle, config, validate_renamed_backup};
+    use super::{StageReq, bundle, config, same_file_bytes, validate_renamed_backup};
+
+    #[test]
+    fn same_file_bytes_handles_chunked_equal_diff_len_and_dirs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let a = tmp.path().join("a.bin");
+        let b = tmp.path().join("b.bin");
+        let c = tmp.path().join("c.bin");
+        let d = tmp.path().join("d.bin");
+        let sub = tmp.path().join("dir");
+        fs::create_dir(&sub)?;
+
+        // Empty files match.
+        fs::write(&a, b"")?;
+        fs::write(&b, b"")?;
+        assert!(same_file_bytes(&a, &b));
+
+        // Multi-chunk (> 8 KiB) identical files match; last-byte diff and len diff fail.
+        let mut data = vec![0x5Au8; 20 * 1024 + 17];
+        fs::write(&a, &data)?;
+        fs::write(&b, &data)?;
+        assert!(same_file_bytes(&a, &b));
+
+        let last = data.len() - 1;
+        data[last] ^= 0xFF;
+        fs::write(&c, &data)?;
+        assert!(!same_file_bytes(&a, &c));
+
+        data.push(0x01);
+        fs::write(&d, &data)?;
+        assert!(!same_file_bytes(&a, &d));
+
+        // Missing path and directories return false.
+        assert!(!same_file_bytes(&a, &tmp.path().join("missing")));
+        assert!(!same_file_bytes(&a, &sub));
+        Ok(())
+    }
 
     #[test]
     fn validate_renamed_backup_requires_clean_clone_for_dot_git_without_source_markers()

@@ -15,12 +15,38 @@ use crate::tools::batch_search::fit::{DEFAULT_TEXT_MATCHES, MAX_LOCATED_MATCHES}
 use crate::utils::telemetry::{TelemetryCacheKind, record_cache_event};
 use crate::utils::trigram::{FileStamp, GramQuery, IndexedFile};
 use crate::utils::workspace_cache::content_index::{self, MAX_INDEXED_QUERIES};
-use std::borrow::Cow;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 const FILES_PER_BATCH: usize = 64;
+const MAX_WAITING_MULTIPLIER: usize = 4;
+const MIN_MAX_WAITING: usize = 8;
+
+const fn max_waiting_batches(workers: usize) -> usize {
+    let scaled = workers.saturating_mul(MAX_WAITING_MULTIPLIER);
+    if scaled > MIN_MAX_WAITING {
+        scaled
+    } else {
+        MIN_MAX_WAITING
+    }
+}
+
+enum ScanBuf<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
+impl ScanBuf<'_> {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Owned(bytes) => bytes.as_slice(),
+            Self::Shared(bytes) => bytes.as_ref(),
+        }
+    }
+}
 
 /// One query, compiled for scanning.
 pub(super) struct ContentSpec {
@@ -340,7 +366,7 @@ impl Scan {
             };
             let mut unchanged = false;
             let mut large_file_turn = None;
-            let mut text: Option<Cow<'_, [u8]>> = None;
+            let mut text: Option<ScanBuf<'_>> = None;
             if let Some(known) = known {
                 let ruled_out = !wanted.iter().any(admitted);
                 if (ruled_out || known.text.is_some())
@@ -351,7 +377,7 @@ impl Scan {
                         continue;
                     }
                     unchanged = true;
-                    text = known.text.as_deref().map(Cow::Borrowed);
+                    text = known.text.as_deref().map(ScanBuf::Borrowed);
                 }
             }
             if !unchanged {
@@ -371,21 +397,35 @@ impl Scan {
                 };
                 unchanged = read.unchanged;
                 reused += usize::from(unchanged);
-                text = match read.contents {
-                    FileContents::Text(text) => Some(Cow::Owned(text)),
+                let raw_bytes = match read.contents {
+                    FileContents::Text(bytes) => Some(bytes),
                     FileContents::Binary if self.files.is_named => {
                         out.hits.extend(skip(wanted, SkipReason::Binary));
                         continue;
                     }
                     FileContents::Binary | FileContents::Gone => None,
                 };
-                if let Some(key) = path.to_str() {
-                    if let Some(file) = read.fresh {
-                        fresh.push((key.to_owned(), file));
-                    } else if let (true, Some(known), Some(text)) = (unchanged, known, &text) {
-                        reread.push((key.to_owned(), known.stamp, Arc::from(text.as_ref())));
+                text = if let Some(bytes) = raw_bytes {
+                    if let Some(key) = path.to_str() {
+                        if let Some(file) = read.fresh {
+                            fresh.push((key.to_owned(), file));
+                            Some(ScanBuf::Owned(bytes))
+                        } else if let (true, Some(known)) = (unchanged, known) {
+                            let shared: Arc<[u8]> = Arc::from(bytes);
+                            reread.push((key.to_owned(), known.stamp, Arc::clone(&shared)));
+                            Some(ScanBuf::Shared(shared))
+                        } else {
+                            Some(ScanBuf::Owned(bytes))
+                        }
+                    } else {
+                        Some(ScanBuf::Owned(bytes))
                     }
-                }
+                } else {
+                    if let (Some(key), Some(file)) = (path.to_str(), read.fresh) {
+                        fresh.push((key.to_owned(), file));
+                    }
+                    None
+                };
             }
             let Some(buf) = text else {
                 continue;
@@ -415,9 +455,14 @@ impl Scan {
                     self.deadline
                 };
                 let is_over = || self.is_over() || Instant::now() >= end;
-                let display = self.files.display(idx);
-                let scanned =
-                    scan_file_bytes(path, display, &buf, &mut decoded, &spec.plan, &is_over);
+                let scanned = scan_file_bytes(
+                    path,
+                    || self.files.display(idx),
+                    buf.as_bytes(),
+                    &mut decoded,
+                    &spec.plan,
+                    &is_over,
+                );
                 if is_limited {
                     let left = time_left.saturating_sub(start.elapsed()).as_micros();
                     let left = u64::try_from(left).unwrap_or(u64::MAX);
@@ -592,13 +637,15 @@ pub(super) async fn scan_files(
     let mut collectors: Vec<Collector> = scan.specs.iter().map(|_| Collector::default()).collect();
     let mut running: JoinSet<(usize, BatchOutput)> = JoinSet::new();
     let mut waiting: BTreeMap<usize, BatchOutput> = BTreeMap::new();
+    let max_waiting = max_waiting_batches(workers);
     let mut next_to_start = 0usize;
     let mut next_to_collect = 0usize;
     let mut timed_out = false;
 
     let outcome = loop {
         while next_to_start < batch_count
-            && running.len() + waiting.len() < workers
+            && running.len() < workers
+            && waiting.len() < max_waiting
             && !scan.stop.load(Ordering::Relaxed)
         {
             if Instant::now() >= deadline {
@@ -706,5 +753,75 @@ mod tests {
         let outside = ScanFiles::under(external, files, base, None);
         assert_eq!(outside.root, external);
         assert_eq!(outside.catalog_root, external);
+    }
+
+    #[test]
+    fn waiting_backpressure_cap_scales_with_workers_and_stays_bounded() {
+        assert_eq!(max_waiting_batches(1), 8);
+        assert_eq!(max_waiting_batches(2), 8);
+        assert_eq!(max_waiting_batches(4), 16);
+        assert_eq!(max_waiting_batches(8), 32);
+    }
+
+    #[tokio::test]
+    async fn ordered_multi_batch_scan_preserves_display_order_and_respects_cap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let total_files = FILES_PER_BATCH * 3 + 11;
+        let mut names = Vec::with_capacity(total_files);
+        for i in 0..total_files {
+            let name = format!("f_{i:04}.txt");
+            let content = if i % 7 == 0 {
+                format!("needle_hit_{i:04}\n")
+            } else {
+                format!("filler_line_{i:04}\n")
+            };
+            std::fs::write(tmp.path().join(&name), content)?;
+            names.push(name);
+        }
+        let make_query = |max_results: Option<serde_json::Value>| SearchQuery {
+            query_type: super::super::SearchQueryType::Text,
+            pattern: "needle_hit_".to_owned(),
+            case_sensitive: Some(true),
+            output_mode: OutputMode::Content,
+            path: None,
+            cwd: None,
+            glob: None,
+            file_type: None,
+            multiline: None,
+            enclosing: None,
+            dedup: None,
+            group_noisy: None,
+            sort_by: None,
+            context_lines: None,
+            max_results,
+        };
+
+        let files_arc: Arc<[String]> = Arc::from(names);
+        let scan_all = ScanFiles::under(tmp.path(), Arc::clone(&files_arc), tmp.path(), Some(""));
+        let specs_all = vec![ContentSpec::compile(&make_query(None), None, false)?];
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let results = scan_files(specs_all, scan_all, &Discovery::default(), deadline).await?;
+        let first = results.first().ok_or("missing result")?;
+        let expected: Vec<String> = (0..total_files)
+            .filter(|i| i % 7 == 0)
+            .map(|i| format!("f_{i:04}.txt"))
+            .collect();
+        let actual: Vec<String> = first.files.iter().map(|f| f.file.clone()).collect();
+        assert_eq!(actual, expected);
+
+        let scan_capped = ScanFiles::under(tmp.path(), files_arc, tmp.path(), Some(""));
+        let specs_capped = vec![ContentSpec::compile(
+            &make_query(Some(serde_json::json!(5))),
+            None,
+            false,
+        )?];
+        let capped = scan_files(specs_capped, scan_capped, &Discovery::default(), deadline).await?;
+        let capped_first = capped.first().ok_or("missing capped result")?;
+        assert_eq!(capped_first.total_matches, 5);
+        assert!(capped_first.truncated);
+        let capped_files: Vec<String> = capped_first.files.iter().map(|f| f.file.clone()).collect();
+        assert_eq!(capped_files, expected.get(..5).unwrap_or(&[]));
+        Ok(())
     }
 }

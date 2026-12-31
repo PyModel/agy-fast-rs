@@ -72,7 +72,7 @@ pub(super) struct LoadedFile {
     credited_bytes: usize,
     pub(super) encoding: TextFileEncoding,
     pub(super) fingerprint: FileFingerprint,
-    pub(super) content_hash: [u8; 32],
+    pub(super) content_hash: Option<[u8; 32]>,
 }
 
 impl LoadedFile {
@@ -102,6 +102,7 @@ fn read_text_file_bounded_single_open(
     max_bytes: u64,
     stop_after_line: Option<usize>,
     need_revision: bool,
+    need_content_hash: bool,
 ) -> Result<LoadedFile, (String, bool)> {
     let file = open_file_for_slice_read(abs_path).map_err(|err| {
         if err.kind() == ErrorKind::NotFound {
@@ -157,7 +158,8 @@ fn read_text_file_bounded_single_open(
     let content_bytes = decoded.content.as_bytes();
     let total_lines = memchr::memchr_iter(b'\n', content_bytes).count() + 1;
     let mut split = decoded.content.split('\n').peekable();
-    let mut lines: Vec<String> = Vec::new();
+    let initial_cap = stop_after_line.map_or(total_lines, |cap| cap.min(total_lines));
+    let mut lines: Vec<String> = Vec::with_capacity(initial_cap);
     while stop_after_line.is_none_or(|cap| lines.len() < cap) {
         let Some(segment) = split.next() else {
             break;
@@ -194,7 +196,7 @@ fn read_text_file_bounded_single_open(
         credited_bytes: 0,
         encoding: decoded.encoding,
         fingerprint: fingerprint_from_meta(&meta),
-        content_hash: content_sha256(&buf),
+        content_hash: need_content_hash.then(|| content_sha256(&buf)),
     })
 }
 
@@ -289,17 +291,14 @@ fn execute_file_load_plan(plan: &FileLoadPlan) -> Result<PreloadedFile, (String,
         DEFAULT_MAX_FILE_BYTES,
         stop_after,
         plan.needs_revision,
+        plan.needs_symbols,
     )?;
     let symbols = if plan.needs_symbols {
         let abs_str = plan.abs_path.to_string_lossy();
         let stable = is_stable_outline_read(&plan.abs_path, loaded.fingerprint, loaded.raw_bytes);
         let cached = if !plan.needs_outline_cache_only && stable {
-            get_cached_outline_with_hash(
-                &plan.abs_path,
-                loaded.fingerprint,
-                Some(loaded.content_hash),
-            )
-            .map(|c| c.symbols)
+            get_cached_outline_with_hash(&plan.abs_path, loaded.fingerprint, loaded.content_hash)
+                .map(|c| c.symbols)
         } else {
             None
         };
@@ -314,7 +313,7 @@ fn execute_file_load_plan(plan: &FileLoadPlan) -> Result<PreloadedFile, (String,
                     loaded.total_lines,
                     loaded.encoding,
                     s.clone(),
-                    Some(loaded.content_hash),
+                    loaded.content_hash,
                 );
             }
             s
@@ -329,7 +328,7 @@ fn execute_file_load_plan(plan: &FileLoadPlan) -> Result<PreloadedFile, (String,
                     loaded.fingerprint,
                     rel_path.clone(),
                     built.clone(),
-                    Some(loaded.content_hash),
+                    loaded.content_hash,
                 );
             }
             loaded.record_served_bytes();
@@ -440,5 +439,38 @@ pub(super) fn rel_display_path(base_cwd: &Path, abs_path: &Path) -> String {
             .map_or_default(|n| n.to_string_lossy().into_owned())
     } else {
         rel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_preload_skips_sha256_and_symbol_preload_computes_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("sample.rs");
+        let body = b"line1\nline2\nline3\nline4\n";
+        std::fs::write(&path, body)?;
+
+        let range_only = read_text_file_bounded_single_open(
+            &path,
+            DEFAULT_MAX_FILE_BYTES,
+            Some(2),
+            false,
+            false,
+        )
+        .map_err(|(msg, _)| msg)?;
+        assert_eq!(range_only.content_hash, None);
+        assert_eq!(range_only.lines, vec!["line1", "line2"]);
+        assert_eq!(range_only.total_lines, 5);
+
+        let with_symbols =
+            read_text_file_bounded_single_open(&path, DEFAULT_MAX_FILE_BYTES, None, false, true)
+                .map_err(|(msg, _)| msg)?;
+        assert_eq!(with_symbols.content_hash, Some(content_sha256(body)));
+        assert_eq!(with_symbols.lines.len(), 5);
+        Ok(())
     }
 }

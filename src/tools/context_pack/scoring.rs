@@ -72,13 +72,16 @@ fn token_match_quality(query_term: &str, token: &str) -> f64 {
     }
 }
 
-pub(crate) fn score_symbol_direct(sym: &GraphSymbol, path: &str, query_terms: &[String]) -> f64 {
+pub(crate) fn score_symbol_direct_with_path_terms(
+    sym: &GraphSymbol,
+    path_terms: &[String],
+    query_terms: &[String],
+) -> f64 {
     if query_terms.is_empty() {
         return 0.0;
     }
-    let name_terms: BTreeSet<String> = tokenize_code_terms(&sym.name).into_iter().collect();
-    let sig_terms: BTreeSet<String> = tokenize_code_terms(&sym.signature).into_iter().collect();
-    let path_terms: BTreeSet<String> = tokenize_code_terms(path).into_iter().collect();
+    let name_terms = tokenize_code_terms(&sym.name);
+    let sig_terms = tokenize_code_terms(&sym.signature);
 
     let mut total = 0.0;
     for q in query_terms {
@@ -258,4 +261,53 @@ pub(crate) fn build_qubo_weights(
     }
 
     (unary, pair, duplicate_pairs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn score_symbol_direct_with_path_terms_matches_deduped_reference() {
+        let sym = GraphSymbol {
+            id: 0,
+            file_id: 0,
+            name: "token_token_validator".to_owned(),
+            kind: "fn".to_owned(),
+            signature: "fn token_token_validator(token: &Token) -> bool".to_owned(),
+            start_line: 1,
+            end_line: 5,
+            is_inline_test: false,
+        };
+        let path = "src/auth/auth_token/token.rs";
+        let query_terms = extract_query_terms("token validator auth missing");
+        let path_terms = tokenize_code_terms(path);
+        let got = score_symbol_direct_with_path_terms(&sym, &path_terms, &query_terms);
+
+        let name_set: BTreeSet<String> = tokenize_code_terms(&sym.name).into_iter().collect();
+        let sig_set: BTreeSet<String> = tokenize_code_terms(&sym.signature).into_iter().collect();
+        let path_set: BTreeSet<String> = tokenize_code_terms(path).into_iter().collect();
+        let mut expected = 0.0;
+        for q in &query_terms {
+            let best_name = name_set
+                .iter()
+                .map(|t| token_match_quality(q, t))
+                .fold(0.0, f64::max);
+            let best_sig = sig_set
+                .iter()
+                .map(|t| token_match_quality(q, t))
+                .fold(0.0, f64::max);
+            let best_path = path_set
+                .iter()
+                .map(|t| token_match_quality(q, t))
+                .fold(0.0, f64::max);
+            expected += 3.0 * best_name + 1.4 * best_sig + 0.8 * best_path;
+        }
+        expected /= usize_to_f64(query_terms.len());
+        assert_eq!(got.to_bits(), expected.to_bits());
+        assert_eq!(
+            score_symbol_direct_with_path_terms(&sym, &path_terms, &[]).to_bits(),
+            0.0_f64.to_bits()
+        );
+    }
 }

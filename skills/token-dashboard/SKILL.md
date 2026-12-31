@@ -2,7 +2,7 @@
 name: token-dashboard
 description: >-
   Launch, inspect, or export the AGY FAST live local token and telemetry dashboard
-  (`agy-fast dashboard`). Use when the user runs `/token-dashboard` or asks to view
+  (`agy-fast-mcp dashboard` / `agy-fast dashboard`). Use when the user runs `/token-dashboard` or asks to view
   Antigravity token usage, cache hit rates, or agy-fast token savings.
 ---
 

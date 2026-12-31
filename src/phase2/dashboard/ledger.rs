@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::{Borrow, Cow};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -15,15 +15,13 @@ use crate::phase2::benchmark::suggest::generate_tuning_recommendations_with_tele
 use crate::phase2::benchmark::{
     AnalyzedSession, SessionBenchAccum, SessionKind, SkippedTranscriptFile, TurnTokenRecord,
     UsageSplitMetrics, build_usage_split_from_benches, filter_session_bench_for_model,
-    merge_session_bench,
 };
 use crate::phase2::telemetry::{
-    SourceEvents, TelemetryFilter, TelemetrySummary, aggregate_events, merge_source_events,
+    SourceEvents, TelemetryFilter, TelemetrySummary, aggregate_events, merge_source_events_cow,
     summarize_sources,
 };
-use crate::utils::telemetry::{
-    canonical_model_label, model_matches_filter, parse_model_id, sanitize_diagnostic_summary,
-};
+use crate::utils::telemetry::attribution::model_matches_canonical;
+use crate::utils::telemetry::{canonical_model_label, parse_model_id, sanitize_diagnostic_summary};
 
 use super::attribution::{
     ConservationInputs, build_model_and_effort_breakdowns, build_orchestrator_summary,
@@ -130,35 +128,13 @@ pub(super) fn insert_unique_str<'a>(list: &mut Vec<&'a str>, val: &'a str) -> bo
     }
 }
 
-fn upsert_acc<'l, 'k>(
-    list: &'l mut Vec<(&'k str, TokenAccum)>,
-    key: &'k str,
-) -> &'l mut TokenAccum {
-    let pos = list.iter().position(|(k, _)| *k == key).unwrap_or_else(|| {
-        list.push((key, TokenAccum::default()));
-        list.len() - 1
-    });
-    &mut list[pos].1
-}
-
 #[inline(never)]
 fn sort_token_accums(list: &mut [(&str, TokenAccum)]) {
-    for i in 1..list.len() {
-        let mut j = i;
-        while j > 0 {
-            let (a, b) = (&list[j - 1], &list[j]);
-            let ord =
-                b.1.total_tokens()
-                    .cmp(&a.1.total_tokens())
-                    .then_with(|| a.0.cmp(b.0));
-            if ord.is_gt() {
-                list.swap(j - 1, j);
-                j -= 1;
-            } else {
-                break;
-            }
-        }
-    }
+    list.sort_unstable_by(|a, b| {
+        b.1.total_tokens()
+            .cmp(&a.1.total_tokens())
+            .then_with(|| a.0.cmp(b.0))
+    });
 }
 
 fn upsert_bucket<'a>(
@@ -220,6 +196,23 @@ impl TokenAccum {
         self.agy_fast_logical_ops = self
             .agy_fast_logical_ops
             .saturating_add(u64::from(t.agy_fast_logical_ops));
+    }
+
+    pub(super) fn add_accum(&mut self, other: &Self) {
+        self.sessions = self.sessions.saturating_add(other.sessions);
+        self.llm_turns = self.llm_turns.saturating_add(other.llm_turns);
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.cache_read_tokens = self
+            .cache_read_tokens
+            .saturating_add(other.cache_read_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.estimated_thinking_tokens = self
+            .estimated_thinking_tokens
+            .saturating_add(other.estimated_thinking_tokens);
+        self.agy_fast_calls = self.agy_fast_calls.saturating_add(other.agy_fast_calls);
+        self.agy_fast_logical_ops = self
+            .agy_fast_logical_ops
+            .saturating_add(other.agy_fast_logical_ops);
     }
 
     pub(super) fn total_tokens(&self) -> u64 {
@@ -457,9 +450,11 @@ fn build_dashboard_snapshot_impl<S: Borrow<AnalyzedSession>>(
     scan_progress: ScanProgress,
 ) -> DashboardSnapshot {
     let agg_start = Instant::now();
-    let mut merged_telem = merge_source_events(telemetry_stores);
+    let mut merged_telem = merge_source_events_cow(telemetry_stores);
     // Discovery includes a default store even before its first write.
-    merged_telem.read_errors += usize::from(telemetry_enabled && telemetry_stores.is_empty());
+    if telemetry_enabled && telemetry_stores.is_empty() {
+        merged_telem.to_mut().read_errors += 1;
+    }
     let telem_filter = TelemetryFilter {
         since_ms: filter
             .window
@@ -486,8 +481,13 @@ fn build_dashboard_snapshot_impl<S: Borrow<AnalyzedSession>>(
     for raw in sessions {
         let s = raw.borrow();
         insert_unique_str(&mut avail_host_surfaces, s.surface.as_str());
+        let mut last_raw_model: Option<&str> = None;
         for t in &s.turns {
-            insert_unique_cow(&mut avail_models, canonical_model_label(&t.model));
+            let raw_model = t.model.as_ref();
+            if last_raw_model != Some(raw_model) {
+                last_raw_model = Some(raw_model);
+                insert_unique_cow(&mut avail_models, canonical_model_label(raw_model));
+            }
         }
     }
     for ev in &merged_telem.events {
@@ -502,7 +502,12 @@ fn build_dashboard_snapshot_impl<S: Borrow<AnalyzedSession>>(
     };
 
     // Filter sessions by host_surface / session_kind / model without cloning raw turn lists.
-    let model_filter = filter.model.as_deref().filter(|s| !s.is_empty());
+    let model_filter_canon = filter
+        .model
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(canonical_model_label);
+    let model_filter = model_filter_canon.as_deref();
     let host_filter = filter.host_surface.as_deref().filter(|s| !s.is_empty());
     let kind_filter = filter.session_kind;
 
@@ -515,7 +520,8 @@ fn build_dashboard_snapshot_impl<S: Borrow<AnalyzedSession>>(
         if kind_filter.is_some_and(|k| s.kind != k) {
             continue;
         }
-        if model_filter.is_some_and(|m| !s.turns.iter().any(|t| model_matches_filter(&t.model, m)))
+        if model_filter
+            .is_some_and(|m| !s.turns.iter().any(|t| model_matches_canonical(&t.model, m)))
         {
             continue;
         }
@@ -533,11 +539,11 @@ fn build_dashboard_snapshot_impl<S: Borrow<AnalyzedSession>>(
     } else {
         filtered_sessions.iter().map(|s| &s.bench).collect()
     };
-    let metrics = merge_session_bench(&bench_accs);
     let usage_split = build_usage_split_from_benches(&bench_accs);
+    let metrics = usage_split.overall.clone();
 
-    let mut by_surface_acc: Vec<(&str, TokenAccum)> = Vec::new();
-    let mut by_kind_acc: Vec<(&str, TokenAccum)> = Vec::new();
+    let mut by_surface_map: HashMap<&str, TokenAccum> = HashMap::new();
+    let mut by_kind_map: HashMap<&str, TokenAccum> = HashMap::new();
     let mut session_rows: Vec<SessionLedgerRow> = Vec::with_capacity(filtered_sessions.len());
     let mut total_acc = TokenAccum::default();
     let mut min_ts: Option<i64> = None;
@@ -553,22 +559,32 @@ fn build_dashboard_snapshot_impl<S: Borrow<AnalyzedSession>>(
         let mut s_misses = 0u64;
         let mut s_total_ops = 0u64;
         let kind_label = session_kind_str(s.kind);
+        let mut last_turn_model: Option<(&str, bool)> = None;
 
-        for t in s
-            .turns
-            .iter()
-            .filter(|t| model_filter.is_none_or(|m| model_matches_filter(&t.model, m)))
-        {
+        for t in &s.turns {
+            let raw_model = t.model.as_ref();
+            let matched = match last_turn_model {
+                Some((prev, prev_ok)) if prev == raw_model => prev_ok,
+                _ => {
+                    let canon = canonical_model_label(raw_model);
+                    let ok = model_filter.is_none_or(|m| canon == m);
+                    last_turn_model = Some((raw_model, ok));
+                    if ok {
+                        let effort = parse_model_id(&canon).effort.as_str();
+                        insert_unique_cow(&mut s_models, canon);
+                        insert_unique_str(&mut s_efforts, effort);
+                    }
+                    ok
+                }
+            };
+            if !matched {
+                continue;
+            }
             s_acc.add_turn(t);
-            total_acc.add_turn(t);
             s_total_ops = s_total_ops.saturating_add(u64::from(t.total_logical_ops));
             if t.cache_miss {
                 s_misses = s_misses.saturating_add(1);
             }
-            insert_unique_cow(&mut s_models, canonical_model_label(&t.model));
-            insert_unique_str(&mut s_efforts, parse_model_id(&t.model).effort.as_str());
-            upsert_acc(&mut by_surface_acc, s.surface.as_str()).add_turn(t);
-            upsert_acc(&mut by_kind_acc, kind_label).add_turn(t);
             if let Some(ms) = t.ts_ms {
                 s_first = Some(s_first.map_or(ms, |c| c.min(ms)));
                 s_last = Some(s_last.map_or(ms, |c| c.max(ms)));
@@ -578,11 +594,15 @@ fn build_dashboard_snapshot_impl<S: Borrow<AnalyzedSession>>(
         }
 
         if s.bench.has_planner {
-            total_acc.sessions = total_acc.sessions.saturating_add(1);
-            let surf_entry = upsert_acc(&mut by_surface_acc, s.surface.as_str());
-            surf_entry.sessions = surf_entry.sessions.saturating_add(1);
-            let kind_entry = upsert_acc(&mut by_kind_acc, kind_label);
-            kind_entry.sessions = kind_entry.sessions.saturating_add(1);
+            s_acc.sessions = 1;
+        }
+        if s_acc.llm_turns > 0 || s_acc.sessions > 0 {
+            total_acc.add_accum(&s_acc);
+            by_surface_map
+                .entry(s.surface.as_str())
+                .or_default()
+                .add_accum(&s_acc);
+            by_kind_map.entry(kind_label).or_default().add_accum(&s_acc);
         }
 
         let avg_packing = if s_acc.agy_fast_calls > 0 {
@@ -623,17 +643,6 @@ fn build_dashboard_snapshot_impl<S: Borrow<AnalyzedSession>>(
             .then_with(|| a.session_id.cmp(&b.session_id))
     });
 
-    for ev in merged_telem
-        .events
-        .iter()
-        .filter(|e| telem_filter.matches(e))
-    {
-        if let Ok(ms) = i64::try_from(ev.ts_ms) {
-            min_ts = Some(min_ts.map_or(ms, |c| c.min(ms)));
-            max_ts = Some(max_ts.map_or(ms, |c| c.max(ms)));
-        }
-    }
-
     let window_span_ms = match (filter.window.since_ms, filter.window.until_ms) {
         (Some(s), Some(u)) => Some(u.saturating_sub(s)),
         _ => filter
@@ -642,6 +651,18 @@ fn build_dashboard_snapshot_impl<S: Borrow<AnalyzedSession>>(
             .and_then(|d| i64::try_from(d).ok())
             .map(|d| d.saturating_mul(DAY_MS)),
     };
+    if window_span_ms.is_none() {
+        for ev in merged_telem
+            .events
+            .iter()
+            .filter(|e| telem_filter.matches(e))
+        {
+            if let Ok(ms) = i64::try_from(ev.ts_ms) {
+                min_ts = Some(min_ts.map_or(ms, |c| c.min(ms)));
+                max_ts = Some(max_ts.map_or(ms, |c| c.max(ms)));
+            }
+        }
+    }
     let observed_span_ms = min_ts.zip(max_ts).map(|(a, b)| b.saturating_sub(a));
     let hourly = window_span_ms
         .or(observed_span_ms)
@@ -653,7 +674,7 @@ fn build_dashboard_snapshot_impl<S: Borrow<AnalyzedSession>>(
         for t in s
             .turns
             .iter()
-            .filter(|t| model_filter.is_none_or(|m| model_matches_filter(&t.model, m)))
+            .filter(|t| model_filter.is_none_or(|m| model_matches_canonical(&t.model, m)))
         {
             let b = upsert_bucket(&mut buckets, t.ts_ms, hourly, gran_label);
             b.llm_turns = b.llm_turns.saturating_add(1);
@@ -690,6 +711,8 @@ fn build_dashboard_snapshot_impl<S: Borrow<AnalyzedSession>>(
     }
     let time_series: Vec<TimeBucketStats> = buckets.into_iter().map(|(_, v)| v).collect();
 
+    let mut by_surface_acc: Vec<(&str, TokenAccum)> = by_surface_map.into_iter().collect();
+    let mut by_kind_acc: Vec<(&str, TokenAccum)> = by_kind_map.into_iter().collect();
     sort_token_accums(&mut by_surface_acc);
     sort_token_accums(&mut by_kind_acc);
 

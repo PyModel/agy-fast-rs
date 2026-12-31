@@ -44,6 +44,23 @@ fn format_nested_omission_footer(omitted_nested: usize, compact: bool) -> String
     }
 }
 
+const fn decimal_digits(value: usize) -> usize {
+    match value.checked_ilog10() {
+        Some(log) => log as usize + 1,
+        None => 1,
+    }
+}
+
+/// Exact UTF-16 and UTF-8 byte length of [`format_nested_omission_footer`] (pure ASCII).
+const fn nested_omission_footer_len(omitted_nested: usize, compact: bool) -> usize {
+    let fixed = if compact {
+        "\n... (+ nested)".len()
+    } else {
+        "\n... (+ nested symbols omitted)".len()
+    };
+    fixed + decimal_digits(omitted_nested)
+}
+
 fn pick_top_level_omission_footer(
     omitted_top: usize,
     min_start: usize,
@@ -135,10 +152,8 @@ pub(super) fn pack_outline_to_budget(
 
     // Branch A: all top-level symbols fit alongside a nested-omission footer
     if nested_total_count > 0 {
-        let full_nested_footer = format_nested_omission_footer(nested_total_count, false);
-        let compact_nested_footer = format_nested_omission_footer(nested_total_count, true);
-        let full_len = utf16_len(&full_nested_footer);
-        let compact_len = utf16_len(&compact_nested_footer);
+        let full_len = nested_omission_footer_len(nested_total_count, false);
+        let compact_len = nested_omission_footer_len(nested_total_count, true);
         let fits_full = top_chars + full_len <= char_budget && top_bytes + full_len <= byte_budget;
         let fits_compact = !fits_full
             && top_chars + compact_len <= char_budget
@@ -165,7 +180,7 @@ pub(super) fn pack_outline_to_budget(
                     };
                     let next_omitted = omitted_nested - 1;
                     let next_footer_len = if next_omitted > 0 {
-                        utf16_len(&format_nested_omission_footer(next_omitted, use_compact))
+                        nested_omission_footer_len(next_omitted, use_compact)
                     } else {
                         0
                     };
@@ -384,7 +399,11 @@ fn contains_complete_block(window: &str, block: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        offset = pos.saturating_add(1);
+        let step = window
+            .get(pos..)
+            .and_then(|s| s.chars().next())
+            .map_or(1, char::len_utf8);
+        offset = pos.saturating_add(step);
     }
     false
 }
@@ -402,7 +421,7 @@ pub(super) fn fit_symbols(
     alternatives.sort_by_cached_key(|(range, short)| {
         let units =
             utf16_len(text.get(range.clone()).unwrap_or_default()).saturating_sub(utf16_len(short));
-        let saved = range.len() - short.len();
+        let saved = range.len().saturating_sub(short.len());
         std::cmp::Reverse((
             units >= char_deficit && saved >= byte_deficit,
             if char_deficit > 0 { units } else { saved },
@@ -414,8 +433,12 @@ pub(super) fn fit_symbols(
             break;
         }
         if let Some(body) = text.get(range.clone()) {
-            remaining_chars -= utf16_len(body) - utf16_len(&short);
-            remaining_bytes -= range.len() - short.len();
+            remaining_chars = remaining_chars
+                .saturating_sub(utf16_len(body))
+                .saturating_add(utf16_len(&short));
+            remaining_bytes = remaining_bytes
+                .saturating_sub(range.len())
+                .saturating_add(short.len());
             selected.push((range, short));
         }
     }
@@ -484,5 +507,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn contains_complete_block_handles_multibyte_utf8_non_line_aligned_matches() {
+        // 2-byte ('λ'), 3-byte ('中'), and 4-byte ('🚀') UTF-8 leading characters appearing
+        // mid-line before a valid line-aligned block must not abort on a mid-codepoint offset.
+        for block in ["λ_sym", "中文_sym", "🚀_sym"] {
+            let window = format!("prefix {block}\n{block}_suffix\n{block}\ntrailer");
+            assert!(
+                contains_complete_block(&window, block),
+                "expected line-aligned match for {block:?}"
+            );
+            let absent = format!("prefix {block}\n{block}_suffix\n");
+            assert!(
+                !contains_complete_block(&absent, block),
+                "non-line-aligned matches must not count for {block:?}"
+            );
+        }
+        assert!(contains_complete_block("🚀_only", "🚀_only"));
+        assert!(!contains_complete_block("abc", ""));
+    }
+
+    #[test]
+    fn nested_omission_footer_len_matches_formatted_string() {
+        for compact in [false, true] {
+            for count in [0usize, 1, 9, 10, 99, 100, 999, 1_000, 99_999, usize::MAX] {
+                let formatted = format_nested_omission_footer(count, compact);
+                let expected_len = nested_omission_footer_len(count, compact);
+                assert_eq!(expected_len, utf16_len(&formatted));
+                assert_eq!(expected_len, formatted.len());
+            }
+        }
+    }
+
+    #[test]
+    fn fit_symbols_handles_non_shrinking_alternatives_without_underflow() {
+        let text = "ab\ncd".to_owned();
+        let fitted = fit_symbols(text, vec![(0..2, "longer_replacement".to_owned())], 1, 1);
+        assert_eq!(fitted, "longer_replacement\ncd");
     }
 }

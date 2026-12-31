@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 
 use crate::utils::exec_utils::{ExecOptions, exec_binary_async, with_non_interactive_git_env};
 use crate::utils::fs_utils::{
-    DEFAULT_IGNORE_DIRS, read_regular_file_nofollow_bounded, relative_path, resolve_path,
+    DEFAULT_IGNORE_DIRS, GITDIR_RE, read_regular_file_nofollow_bounded, relative_path, resolve_path,
 };
 use crate::utils::gitignore::{GitignoreRule, is_gitignored, parse_gitignore_rules};
 use crate::utils::session_workspace::{
@@ -76,8 +76,6 @@ static PNPM_PACKAGES_TOP_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^packages\s*:(.*)$").ok());
 static YAML_SEQ_ITEM_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^\s*-\s+(.+)$").ok());
-static GITDIR_RE: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"(?im)^gitdir:\s*(.+)$").ok());
 static UNBORN_BRANCH_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^(?:No commits yet|Initial commit) on (.+)$").ok());
 static HEAD_DETACHED_RE: LazyLock<Option<Regex>> =

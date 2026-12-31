@@ -53,7 +53,7 @@ jobs:
         with:
           prefix-key: v2-ci-gate
 
-      - name: Install prebuilt cargo-deny and cargo-dist
+      - name: Install prebuilt cargo-deny@0.22.3, cargo-dist@0.34.0, and cargo-nextest@0.9.154
         timeout-minutes: 5
         uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
@@ -84,7 +84,7 @@ jobs:
           0000000000000000000000000000000000000000000000000000000000000004  agy-fast-rs-x86_64-unknown-linux-gnu.tar.gz
           EOF
           python3 scripts/update_homebrew_formula.py \
-            --tag v0.3.0 \
+            --tag v0.0.0-smoke \
             --repo PyModel/agy-fast-rs \
             --checksums "$SUM_FILE" \
             --output "$FORMULA_OUT"
@@ -117,7 +117,7 @@ jobs:
         if: always()
         timeout-minutes: 2
         shell: bash
-        run: rm -rf target/msrv-1.101
+        run: rm -rf target/msrv-*
 
       - name: Failure diagnostics
         if: failure()

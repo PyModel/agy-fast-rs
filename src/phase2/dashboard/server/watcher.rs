@@ -1,7 +1,8 @@
 //! Background watcher: polls telemetry stores and the shared transcript corpus cache,
 //! publishing changed window snapshots to the shared dashboard state.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,34 @@ pub(super) fn compute_telemetry_fingerprint(sources: &[TelemetrySource]) -> Vec<
         .collect()
 }
 
+/// Waits up to `interval` on `cv` so shutdown wakes the watcher immediately while
+/// ignoring unrelated SSE notifications until the tick deadline elapses.
+fn wait_for_next_tick(
+    lock: &Mutex<u64>,
+    cv: &Condvar,
+    shutdown: &AtomicBool,
+    interval: Duration,
+) -> bool {
+    let deadline = Instant::now() + interval;
+    let Ok(mut guard) = lock.lock() else {
+        thread::sleep(interval);
+        return !shutdown.load(Ordering::Acquire);
+    };
+    loop {
+        if shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return true;
+        }
+        // The deadline decides, because a timed wait can end a little early on Windows.
+        (guard, _) = cv
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
 pub(super) fn run_watcher_loop(
     state: &SharedDashboardState,
     interval: Duration,
@@ -33,11 +62,12 @@ pub(super) fn run_watcher_loop(
     let mut last_rediscover = Instant::now();
     let mut last_transcript = Instant::now();
 
-    while !state.shutdown.load(Ordering::Acquire) {
-        thread::sleep(interval);
-        if state.shutdown.load(Ordering::Acquire) {
-            break;
-        }
+    while wait_for_next_tick(
+        &state.notify_lock,
+        &state.notify_cv,
+        &state.shutdown,
+        interval,
+    ) {
         if last_rediscover.elapsed() >= rediscover_every {
             last_rediscover = Instant::now();
             if state.sources_cfg.telemetry_sources.is_none() {
@@ -153,13 +183,56 @@ fn poll_transcripts_once(state: &SharedDashboardState) {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use crate::phase2::telemetry::TelemetrySource;
     use crate::utils::telemetry::{
         ACTIVE_SEGMENT_NAME, HOOK_ATTRIBUTION_SEGMENT_NAME, TelemetryPaths,
     };
 
-    use super::compute_telemetry_fingerprint;
+    use super::{compute_telemetry_fingerprint, wait_for_next_tick};
+
+    #[test]
+    fn a_tick_ends_at_shutdown_or_its_deadline_and_not_at_other_notifications() {
+        let lock = Mutex::new(0);
+        let cv = Condvar::new();
+        let shutdown = AtomicBool::new(false);
+        let long = Duration::from_mins(1);
+        // The signal comes at different moments: before, during and after the start of the wait.
+        for round in 0..40u64 {
+            shutdown.store(false, Ordering::Release);
+            let started = Instant::now();
+            let ticked = thread::scope(|scope| {
+                let waiter = scope.spawn(|| wait_for_next_tick(&lock, &cv, &shutdown, long));
+                thread::sleep(Duration::from_micros(round * 50));
+                shutdown.store(true, Ordering::Release);
+                if let Ok(mut seq) = lock.lock() {
+                    *seq += 1;
+                    cv.notify_all();
+                }
+                waiter.join()
+            });
+            assert!(matches!(ticked, Ok(false)), "round {round}");
+            assert!(started.elapsed() < long / 2, "round {round}");
+        }
+
+        shutdown.store(false, Ordering::Release);
+        let short = Duration::from_millis(60);
+        let started = Instant::now();
+        let ticked = thread::scope(|scope| {
+            let waiter = scope.spawn(|| wait_for_next_tick(&lock, &cv, &shutdown, short));
+            while !waiter.is_finished() {
+                cv.notify_all();
+                thread::sleep(Duration::from_millis(1));
+            }
+            waiter.join()
+        });
+        assert!(matches!(ticked, Ok(true)));
+        assert!(started.elapsed() >= short);
+    }
 
     #[test]
     fn fingerprint_tracks_both_streams_across_rotation_and_ignores_non_segments()
