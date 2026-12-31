@@ -64,6 +64,72 @@ async fn a_running_server_follows_the_saved_setting() -> TestResult {
     Ok(())
 }
 
+/// The process ends before the writer gives up on a store that another process has locked.
+#[cfg(unix)]
+#[test]
+fn a_server_that_ends_with_unwritten_calls_warns_once() -> TestResult {
+    use rustix::fs::{FlockOperation, flock};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let tmp = tempfile::tempdir()?;
+    let root = fs::canonicalize(tmp.path())?;
+    let env = env_of(&root);
+    let paths = resolve_telemetry_paths(Some(&env)).ok_or("no telemetry paths")?;
+    fs::write(root.join("a.rs"), "pub fn ok_fn() -> u32 { 7 }\n")?;
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "quick_outline", "arguments": { "cwd": root, "paths": ["a.rs"] } }
+    });
+    // The first server makes the store, which the second one finds locked.
+    let mut lock = None;
+    for is_locked in [false, true] {
+        if is_locked {
+            let file = fs::File::create(paths.telemetry_dir.join(".rotate.lock"))?;
+            flock(&file, FlockOperation::LockExclusive)?;
+            lock = Some(file);
+        }
+        let mut child = Command::new(env!("CARGO_BIN_EXE_agy-fast-mcp"))
+            .current_dir(&root)
+            .env_clear()
+            .envs(&env)
+            .env("PATH", "/usr/bin:/bin")
+            .env("AGY_FAST_AUTO_UPDATE", "off")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().ok_or("no stdin")?;
+        let mut stdout = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+        writeln!(stdin, "{call}")?;
+        let mut answer = String::new();
+        stdout.read_line(&mut answer)?;
+        assert!(answer.contains("ok_fn"), "{answer}");
+        // Close it after the first attempt of the writer.
+        if is_locked {
+            std::thread::sleep(Duration::from_millis(500));
+        } else {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while read_events(&paths).events.is_empty() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        drop(stdin);
+        let mut errors = child.stderr.take().ok_or("no stderr")?;
+        let mut stderr = String::new();
+        errors.read_to_string(&mut stderr)?;
+        child.wait()?;
+        let warnings = stderr.matches("local telemetry write failed").count();
+        assert_eq!(warnings, usize::from(is_locked), "{stderr}");
+    }
+    drop(lock);
+    assert_eq!(read_events(&paths).events.len(), 1);
+    Ok(())
+}
+
 /// `agy-fast config` shows the saved value for these, so recording must follow it too.
 #[test]
 fn a_value_that_is_not_a_flag_does_not_override_the_saved_setting() -> TestResult {

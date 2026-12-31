@@ -6,7 +6,7 @@ use super::connections::{Lease, Leases, PULSE, PendingLeases};
 use super::recorder::{Record, Recorder};
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -52,6 +52,9 @@ impl BackgroundWriter {
 
 static BG_WRITER: OnceLock<BackgroundWriter> = OnceLock::new();
 static LOST_EVENTS: LazyLock<Arc<AtomicU64>> = LazyLock::new(Arc::default);
+/// Whether the writer thread has a call that is not in a store yet.
+static HAS_UNWRITTEN: AtomicBool = AtomicBool::new(false);
+static HAS_WARNED: AtomicBool = AtomicBool::new(false);
 
 fn active_policy() -> RotationPolicy {
     RotationPolicy::default()
@@ -75,6 +78,7 @@ impl Worker {
                 Ok(ControlFlow::Break(())) => return,
                 Err(_) => self.recorder.recover_from_panic(),
             }
+            HAS_UNWRITTEN.store(self.recorder.has_waiting_calls(), Ordering::Relaxed);
         }
     }
 
@@ -101,7 +105,12 @@ impl Worker {
         };
         match msg {
             WriterMsg::Connection(weak) => self.leases.track(weak),
-            WriterMsg::Event(record) => self.recorder.record(record),
+            WriterMsg::Event(record) => {
+                if record.is_call() {
+                    HAS_UNWRITTEN.store(true, Ordering::Relaxed);
+                }
+                self.recorder.record(record);
+            }
             WriterMsg::Flush(ack) => {
                 self.leases.flush();
                 self.recorder.drain();
@@ -190,6 +199,13 @@ pub(super) fn report_loss() {
     let _ = std::io::stderr().write_all(b"agy-fast: local telemetry write failed\n");
 }
 
+/// The first loss of a server is enough to tell the user.
+pub(super) fn report_loss_once() {
+    if !HAS_WARNED.swap(true, Ordering::Relaxed) {
+        report_loss();
+    }
+}
+
 pub(crate) fn oneshot_paths() -> Option<TelemetryPaths> {
     if !super::is_telemetry_enabled(None) {
         return None;
@@ -222,15 +238,18 @@ pub fn flush_background(timeout: Duration) {
 
 /// Drain the queue before the process exits, waiting about `timeout` in all (a retry sleep and
 /// thread scheduling can add a little). Losses that no later event carried are written as one gap
-/// marker.
+/// marker. When the time ends first, the process exits before the writer can tell the user.
 pub fn close_background(timeout: Duration) {
-    send_and_wait(WriterMsg::Close, timeout);
+    if !send_and_wait(WriterMsg::Close, timeout) && HAS_UNWRITTEN.load(Ordering::Relaxed) {
+        report_loss_once();
+    }
 }
 
 /// A full queue is retried until the deadline, so the writer can drain it and still receive this.
-fn send_and_wait(msg: impl FnOnce(mpsc::SyncSender<()>) -> WriterMsg, timeout: Duration) {
+/// Returns whether the writer finished in time.
+fn send_and_wait(msg: impl FnOnce(mpsc::SyncSender<()>) -> WriterMsg, timeout: Duration) -> bool {
     let Some(writer) = BG_WRITER.get() else {
-        return;
+        return true;
     };
     let deadline = Instant::now() + timeout;
     let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
@@ -242,10 +261,11 @@ fn send_and_wait(msg: impl FnOnce(mpsc::SyncSender<()>) -> WriterMsg, timeout: D
                 msg = back;
                 thread::sleep(SEND_RETRY_INTERVAL);
             }
-            Err(_) => return,
+            Err(_) => return false,
         }
     }
-    let _ = ack_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    let left = deadline.saturating_duration_since(Instant::now());
+    ack_rx.recv_timeout(left).is_ok()
 }
 
 /// Sum of [`TelemetryEvent::dropped`] over events and gap markers: what MCP servers failed to
@@ -267,7 +287,8 @@ fn the_writer_goes_on_after_a_panic() -> Result<(), Box<dyn std::error::Error>> 
         rx,
         recorder: Recorder::with_sink(
             Arc::default(),
-            Box::new(move |event, _, _| {
+            Box::new(move |record| {
+                let event = &record.event;
                 if event.ws == "panics" {
                     std::panic::resume_unwind(Box::new("test"));
                 }

@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use super::config::Consent;
 use super::storage::{
-    RotationPolicy, TelemetryPaths, append_hook_attribution_to_verified_dir,
-    append_line_to_verified_dir, serialize_event_bounded,
+    Append, EVENTS_STREAM, HOOK_ATTR_STREAM, RotationPolicy, TelemetryPaths, append_line_to_stream,
+    serialize_event_bounded,
 };
 use super::{TelemetryEvent, writer};
 use crate::utils::fs_utils::create_strict_dir_0700;
@@ -31,7 +31,7 @@ pub(super) struct Record {
 
 impl Record {
     /// Hook observations are not calls, so a lost one is not a lost call.
-    fn is_call(&self) -> bool {
+    pub(super) fn is_call(&self) -> bool {
         !self.event.is_hook_attribution()
     }
 }
@@ -43,10 +43,11 @@ pub(super) enum Outcome {
     Refused,
     /// No store can take this event.
     Invalid,
+    /// The user turned telemetry off during the attempt.
+    Denied,
 }
 
-pub(super) type Sink =
-    Box<dyn FnMut(&TelemetryEvent, &TelemetryPaths, RotationPolicy) -> Outcome + Send>;
+pub(super) type Sink = Box<dyn FnMut(&Record) -> Outcome + Send>;
 
 /// Where a gap marker goes when no later event carries the losses.
 struct Target {
@@ -66,7 +67,6 @@ pub(super) struct Recorder {
     /// What a panic in the current write loses.
     at_risk: u64,
     last_target: Option<Target>,
-    has_warned: bool,
 }
 
 impl Recorder {
@@ -84,13 +84,16 @@ impl Recorder {
             lost,
             at_risk: 0,
             last_target: None,
-            has_warned: false,
         }
     }
 
     /// When the writer must wake to try the waiting events again.
     pub(super) const fn retry_at(&self) -> Option<Instant> {
         self.retry_at
+    }
+
+    pub(super) fn has_waiting_calls(&self) -> bool {
+        self.waiting.iter().any(Record::is_call)
     }
 
     pub(super) fn retry_if_due(&mut self) {
@@ -101,8 +104,7 @@ impl Recorder {
 
     pub(super) fn record(&mut self, mut record: Record) {
         if !record.consent.is_granted() {
-            // Nobody asks again until the next retry, and the user can have allowed it by then.
-            self.waiting.retain(|waiting| waiting.consent.is_granted());
+            self.drop_denied();
             return;
         }
         if record.is_call() {
@@ -120,8 +122,15 @@ impl Recorder {
             .waiting
             .iter()
             .any(|waiting| waiting.paths.telemetry_dir == *store);
-        if !is_held && self.write(&mut record) != Outcome::Refused {
-            return;
+        if !is_held {
+            match self.write(&mut record) {
+                Outcome::Refused => {}
+                Outcome::Written | Outcome::Invalid => return,
+                Outcome::Denied => {
+                    self.drop_denied();
+                    return;
+                }
+            }
         }
         if self.waiting.len() >= MAX_WAITING
             && let Some(oldest) = self.waiting.pop_front()
@@ -132,6 +141,11 @@ impl Recorder {
         if self.retry_at.is_none() {
             self.wait_for_retry();
         }
+    }
+
+    /// Nobody asks again until the next retry, and the user can have allowed it by then.
+    fn drop_denied(&mut self) {
+        self.waiting.retain(|waiting| waiting.consent.is_granted());
     }
 
     fn wait_for_retry(&mut self) {
@@ -178,16 +192,16 @@ impl Recorder {
         };
         if carried > 0 {
             // The senders count what the full queue refuses, and leave the warning to this thread.
-            self.warn_once();
+            writer::report_loss_once();
         }
         let own = record.event.dropped;
         record.event.dropped = own.saturating_add(carried);
         self.at_risk = carried.saturating_add(u64::from(is_call));
-        let outcome = (self.sink)(&record.event, &record.paths, record.policy);
+        let outcome = (self.sink)(record);
         let at_risk = std::mem::take(&mut self.at_risk);
         match outcome {
             Outcome::Written => {}
-            Outcome::Refused => {
+            Outcome::Refused | Outcome::Denied => {
                 record.event.dropped = own;
                 self.lost.fetch_add(carried, Ordering::Relaxed);
             }
@@ -210,10 +224,15 @@ impl Recorder {
             return;
         };
         if self.lost.load(Ordering::Relaxed) > 0 && target.consent.is_granted() {
-            self.warn_once();
+            writer::report_loss_once();
             let lost = self.lost.swap(0, Ordering::Relaxed);
-            let marker = TelemetryEvent::gap_marker(target.ws.clone(), lost);
-            if (self.sink)(&marker, &target.paths, target.policy) != Outcome::Written {
+            let marker = Record {
+                event: Box::new(TelemetryEvent::gap_marker(target.ws.clone(), lost)),
+                paths: target.paths.clone(),
+                policy: target.policy,
+                consent: target.consent.clone(),
+            };
+            if (self.sink)(&marker) != Outcome::Written {
                 self.lost.fetch_add(lost, Ordering::Relaxed);
             }
         }
@@ -231,14 +250,7 @@ impl Recorder {
             return;
         }
         self.lost.fetch_add(count, Ordering::Relaxed);
-        self.warn_once();
-    }
-
-    fn warn_once(&mut self) {
-        if !self.has_warned {
-            self.has_warned = true;
-            writer::report_loss();
-        }
+        writer::report_loss_once();
     }
 }
 
@@ -246,8 +258,9 @@ impl Recorder {
 /// the directory may have been removed or replaced.
 fn store_sink() -> Sink {
     let mut verified: Option<(PathBuf, PathBuf)> = None;
-    Box::new(move |event, paths, policy| {
-        let Some(line) = serialize_event_bounded(event) else {
+    Box::new(move |record| {
+        let paths = &record.paths;
+        let Some(line) = serialize_event_bounded(&record.event) else {
             return Outcome::Invalid;
         };
         let real_dir = match verified.take() {
@@ -257,13 +270,16 @@ fn store_sink() -> Sink {
         let Some(real_dir) = real_dir else {
             return Outcome::Refused;
         };
-        let is_written = if event.is_hook_attribution() {
-            append_hook_attribution_to_verified_dir(&real_dir, &line, policy)
+        let stream = if record.event.is_hook_attribution() {
+            HOOK_ATTR_STREAM
         } else {
-            append_line_to_verified_dir(&real_dir, &line, policy)
+            EVENTS_STREAM
         };
-        if !is_written {
-            return Outcome::Refused;
+        let is_allowed = || record.consent.is_granted();
+        match append_line_to_stream(&real_dir, &line, record.policy, stream, is_allowed) {
+            Append::Refused => return Outcome::Refused,
+            Append::Denied => return Outcome::Denied,
+            Append::Written => {}
         }
         verified = Some((paths.telemetry_dir.clone(), real_dir));
         Outcome::Written
@@ -275,6 +291,7 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Mutex;
 
+    use super::super::storage::StreamLock;
     use super::*;
 
     type Log = Arc<Mutex<Vec<(String, u64)>>>;
@@ -285,12 +302,12 @@ mod tests {
     ) -> (Recorder, Log) {
         let log = Log::default();
         let stored = Arc::clone(&log);
-        let sink: Sink = Box::new(move |event, paths, _| {
-            let outcome = takes(event, paths);
+        let sink: Sink = Box::new(move |record| {
+            let outcome = takes(&record.event, &record.paths);
             if outcome == Outcome::Written
                 && let Ok(mut stored) = stored.lock()
             {
-                stored.push((event.ws.clone(), event.dropped));
+                stored.push((record.event.ws.clone(), record.event.dropped));
             }
             outcome
         });
@@ -439,6 +456,39 @@ mod tests {
         recorder.drain();
         assert_eq!(stored(&log), named(&[("after", 0)]));
         assert!(recorder.waiting.is_empty());
+        Ok(())
+    }
+
+    /// The attempt waits for the lock, and the user turns telemetry off during that wait.
+    #[test]
+    fn an_opt_out_during_an_attempt_is_no_loss() -> std::io::Result<()> {
+        let (mut recorder, log) = recorder(|event, _| match event.ws.as_str() {
+            "lost" => Outcome::Invalid,
+            "denied" => Outcome::Denied,
+            _ => Outcome::Written,
+        });
+        for name in ["lost", "denied", "next"] {
+            recorder.record(call(name, "s"));
+        }
+        assert_eq!(stored(&log), named(&[("next", 1)]), "only `lost` counts");
+        assert_eq!(recorder.retry_at(), None);
+
+        let tmp = tempfile::tempdir()?;
+        let dir = std::fs::canonicalize(tmp.path())?;
+        let policy = RotationPolicy::default();
+        let line = serialize_event_bounded(&call("a", "s").event)
+            .ok_or_else(|| std::io::Error::other("no line"))?;
+        for (is_allowed, expected) in [(false, Append::Denied), (true, Append::Written)] {
+            let mut has_lock = false;
+            let outcome = append_line_to_stream(&dir, &line, policy, EVENTS_STREAM, || {
+                let name = EVENTS_STREAM.lock_name;
+                has_lock = StreamLock::acquire_exclusive(&dir, name, Duration::ZERO).is_none();
+                is_allowed
+            });
+            assert_eq!(outcome, expected);
+            assert!(has_lock, "the question comes after the wait");
+            assert_eq!(dir.join(EVENTS_STREAM.active_name).exists(), is_allowed);
+        }
         Ok(())
     }
 
