@@ -127,9 +127,8 @@ pub(crate) fn get_updater_paths(env: &EnvMap, plugin_dir: Option<&Path>) -> Upda
 
 /// The directory to lock for the files of the plugin at `plugin_dir`, also when that is a link.
 ///
-/// `None` when it is the cache directory, which `AGY_FAST_CACHE_DIR` makes possible. Nobody can
-/// delete that one and keep the plugin. The Swarm rules also lock it, so an install that cleans
-/// them would wait for itself.
+/// `None` when it is the cache directory of any home. Nobody can delete that one and keep the
+/// plugin. The Swarm rules also lock it, so an install that cleans them would wait for itself.
 pub(crate) fn plugins_dir_of(paths: &UpdaterPaths, plugin_dir: &Path) -> Option<PathBuf> {
     let files = canonicalize_existing_path(plugin_dir);
     other_than_cache_dir(paths, files.parent()?)
@@ -141,8 +140,11 @@ pub(crate) fn entry_plugins_dir_of(paths: &UpdaterPaths, plugin_dir: &Path) -> O
 }
 
 fn other_than_cache_dir(paths: &UpdaterPaths, dir: &Path) -> Option<PathBuf> {
-    let cache_dir = canonicalize_existing_path(&paths.cache_dir);
-    (to_compare_path(dir) != to_compare_path(&cache_dir)).then(|| dir.to_path_buf())
+    // `AGY_FAST_CACHE_DIR` can have any name. Without it, every home has its cache here, also that
+    // of `GEMINI_HOME` or of another profile, and neither of the two directories can be a link.
+    let is_cache_dir = dir.ends_with("cache/agy-fast")
+        || to_compare_path(dir) == to_compare_path(&canonicalize_existing_path(&paths.cache_dir));
+    (!is_cache_dir).then(|| dir.to_path_buf())
 }
 
 /// The lock of the directory entry `plugin_dir`, for operations that replace the entry.

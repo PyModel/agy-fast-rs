@@ -276,16 +276,26 @@ pub(super) mod tests {
     #[test]
     fn a_plugin_in_the_cache_directory_leaves_the_swarm_lock_free() -> TestResult {
         let tmp = tempfile::tempdir()?;
-        let cache = fs::canonicalize(tmp.path())?.join("cache");
+        let root = fs::canonicalize(tmp.path())?;
         let mut env = updater::EnvMap::new();
-        let text = cache.to_string_lossy().into_owned();
-        env.insert("AGY_FAST_CACHE_DIR".into(), text);
-        let targets = lock_targets_in(&env, &cache.join("agy-fast"), Operation::Install);
-        let held = wait_for_locks(&targets, None, Duration::ZERO, true)?;
-        assert!(held.is_some());
-        assert!(crate::utils::swarm_rules::try_acquire_swarm_rules_lock(&cache).is_ok());
-        let second = wait_for_locks(&targets, None, Duration::ZERO, true);
-        assert!(second.is_err_and(|e| e.contains("still holds")));
+        let home = root.join("home").to_string_lossy().into_owned();
+        env.insert("HOME".into(), home.clone());
+        env.insert("USERPROFILE".into(), home);
+        // The cache of `GEMINI_HOME`, which the updater does not use, and then a cache of any name.
+        for (cache, is_custom) in [("gemini/cache/agy-fast", false), ("custom", true)] {
+            let cache = root.join(cache);
+            if is_custom {
+                let text = cache.to_string_lossy().into_owned();
+                env.insert("AGY_FAST_CACHE_DIR".into(), text);
+            }
+            let targets = lock_targets_in(&env, &cache.join("agy-fast"), Operation::Install);
+            let held = wait_for_locks(&targets, None, Duration::ZERO, true)?;
+            assert!(held.is_some());
+            let swarm = crate::utils::swarm_rules::try_acquire_swarm_rules_lock(&cache);
+            assert!(swarm.is_ok(), "{}", cache.display());
+            let second = wait_for_locks(&targets, None, Duration::ZERO, true);
+            assert!(second.is_err_and(|e| e.contains("still holds")));
+        }
         Ok(())
     }
 
