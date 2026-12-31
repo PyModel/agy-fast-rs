@@ -14,8 +14,8 @@ use serde_json::{Map, Value, json};
 use super::super::updater::compare_semver;
 use super::{
     PLUGIN_NAME, canonicalize_entry_compare_path, canonicalize_existing_path, config,
-    extract_semver_from_label, is_dir_safe, is_executable_file, lstat_safe, native_binary_path,
-    recovery, to_compare_path,
+    extract_semver_from_label, is_dir_safe, is_executable_file, is_same_entry, lstat_safe,
+    native_binary_path, recovery,
 };
 use crate::utils::exec_utils::busy_retry::CommandBusyRetry;
 use crate::utils::fs_utils::resolve_path;
@@ -472,16 +472,18 @@ pub fn detect_antigravity_surfaces(
 #[must_use]
 pub fn discover_isolated_plugin_dirs(primary_global_dir: &Path) -> Vec<IsolatedProfile> {
     let home = config::get_home_dir();
-    let def_cmp = to_compare_path(&canonicalize_existing_path(&home.join(".gemini")));
+    let main_root = canonicalize_existing_path(&home.join(".gemini"));
     let mut seen = HashSet::from([canonicalize_entry_compare_path(primary_global_dir)]);
     let mut out = Vec::new();
     let mut add = |root: &Path, label: String| {
         let resolved = resolve_path(&root.to_string_lossy(), None);
-        if to_compare_path(&canonicalize_existing_path(&resolved)) == def_cmp {
+        if is_same_entry(&canonicalize_existing_path(&resolved), &main_root) {
             return;
         }
         let plugin_dir = resolved.join("config/plugins").join(PLUGIN_NAME);
-        if seen.insert(canonicalize_entry_compare_path(&plugin_dir)) {
+        if !is_same_entry(&plugin_dir, primary_global_dir)
+            && seen.insert(canonicalize_entry_compare_path(&plugin_dir))
+        {
             out.push(IsolatedProfile {
                 gemini_root: resolved,
                 plugin_dir,
