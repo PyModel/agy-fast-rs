@@ -622,4 +622,40 @@ mod tests {
         );
         Ok(())
     }
+
+    /// A copy over the file can keep its size and both times that Windows reports.
+    #[test]
+    fn global_config_change_with_the_same_size_and_times_is_seen()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write;
+        use std::time::{Duration, SystemTime};
+
+        let tmp = tempfile::tempdir()?;
+        let gitconfig = tmp.path().join(".gitconfig");
+        let slot: Mutex<Option<CachedGlobalConfig>> = Mutex::new(None);
+        std::fs::write(&gitconfig, "")?;
+        for value in ["~/.one", "~/.two", "~/.six"] {
+            // Longer than one step of the clock that stamps a change on Linux.
+            std::thread::sleep(Duration::from_millis(30));
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&gitconfig)?;
+            write!(file, "[core]\n\texcludesFile = {value}\n")?;
+            file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))?;
+            drop(file);
+            for _ in 0..2 {
+                let seen = resolve_configured_excludes_file(
+                    Some(tmp.path()),
+                    None,
+                    [Some(gitconfig.clone()), None],
+                    1_700_000_010_000,
+                    &slot,
+                    read_gitconfig_excludes_file,
+                );
+                assert_eq!(seen.as_deref(), Some(value));
+            }
+        }
+        Ok(())
+    }
 }
