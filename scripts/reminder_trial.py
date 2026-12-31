@@ -25,6 +25,9 @@ ARMS = ("sent", "withheld")
 FAST_TOOLS = ("batch_search", "apply_edits", "read_slices", "quick_outline", "run_checks")
 FAST_SERVERS = ("fast", "agy-fast_fast", "agy-fast")
 FAST_PROGRAMS = ("agy-fast", "agy-fast-mcp", "agy-fast.exe", "agy-fast-mcp.exe")
+CLI_TOOLS = ("search", "batch_search", "outline", "quick_outline", "slice", "slices", "read_slices",
+             "pack", "edit", "apply_edits", "check", "checks", "run_checks")
+FINGERPRINT_BYTES = 64
 ENV_OPTIONS_WITH_VALUE = ("-u", "--unset", "-C", "--chdir")
 SERVER_KEYS = ("ServerName", "serverName", "server_name", "server", "mcpServer", "mcp_server")
 TOOL_KEYS = ("ToolName", "toolName", "tool_name", "name")
@@ -55,8 +58,29 @@ def identifier(value):
     return value if isinstance(value, str) else None
 
 
+def is_separator(word):
+    return bool(word) and set(word) <= set("();<>|&")
+
+
+def runs_tool(program, words):
+    """Whether these words after the program run a tool, and do not only print help."""
+    if program.startswith("agy-fast") and "mcp" not in program and words[:1] == ["mcp"]:
+        words = words[1:]
+    if words[:1] != ["--cli"] or len(words) < 2 or words[1].lower() not in CLI_TOOLS:
+        return False
+    previous = ""
+    for word in words[2:]:
+        if word == "--" or is_separator(word):
+            break
+        # Right after another option, it is the value of that option.
+        if word in ("-h", "--help") and not previous.startswith("-"):
+            return False
+        previous = word
+    return True
+
+
 def runs_fast_cli(command):
-    """Whether the shell runs `agy-fast --cli`, and does not only mention it."""
+    """Whether the shell runs a tool with `agy-fast --cli`, and does not only mention it."""
     # An unescaped backslash at the end of a line continues it.
     command = re.sub(r"(?<!\\)((?:\\\\)*)\\\r?\n", r"\1", command)
     # A backslash before a letter is a Windows path. The lexer would drop it.
@@ -69,9 +93,9 @@ def runs_fast_cli(command):
     except ValueError:
         return False
     at_command, in_env, previous = True, False, ""
-    for word, following in zip(words, [*words[1:], ""]):
+    for index, word in enumerate(words):
         name = PurePath(word).name
-        if word and set(word) <= set("();<>|&"):
+        if is_separator(word):
             at_command, in_env = not set(word) & set("<>"), False
         elif not at_command or re.match(r"[A-Za-z_]\w*=", word):
             pass
@@ -79,7 +103,7 @@ def runs_fast_cli(command):
             pass
         elif name == "env":
             in_env = True
-        elif name in FAST_PROGRAMS and following == "--cli":
+        elif name in FAST_PROGRAMS and runs_tool(name, words[index + 1:]):
             return True
         else:
             at_command = False
@@ -157,9 +181,33 @@ def outcome(steps, window):
     }
 
 
-def read_steps(path, offset):
-    with open(path, "rb") as transcript:
-        transcript.seek(offset)
+def fnv1a64(data):
+    value = 0xCBF29CE484222325
+    for byte in data:
+        value = (value ^ byte) * 0x100000001B3 % 2**64
+    return f"{value:016x}"
+
+
+def is_same_transcript(transcript, row):
+    """Whether the bytes around the saved offset are those of the decision (see `anchor.rs`)."""
+    size = min(row["offset"], FINGERPRINT_BYTES)
+    transcript.seek(0)
+    head = transcript.read(size)
+    transcript.seek(row["offset"] - size)
+    tail = transcript.read(size)
+    return (len(tail) == size
+            and [fnv1a64(head), fnv1a64(tail)] == [row.get("headHash"), row.get("tailHash")])
+
+
+def has_fingerprint(row):
+    return "headHash" in row or "tailHash" in row
+
+
+def read_steps(row):
+    with open(row["transcriptPath"], "rb") as transcript:
+        if has_fingerprint(row) and not is_same_transcript(transcript, row):
+            return
+        transcript.seek(row["offset"])
         for line in transcript:
             try:
                 step = json.loads(line)
@@ -185,14 +233,15 @@ def load(log, window):
         result = None
         if row.get("transcriptPath") and row.get("offset") is not None:
             try:
-                result = outcome(read_steps(row["transcriptPath"], row["offset"]), window)
+                result = outcome(read_steps(row), window)
             except OSError:
                 pass
         if result is None:
             skipped[arm] += 1
         else:
             done[arm].append({**result, "hook_us": row.get("hookUs") or 0,
-                              "session": row.get("conversationId")})
+                              "session": row.get("conversationId"),
+                              "unverified": not has_fingerprint(row)})
     return done, skipped
 
 
@@ -234,7 +283,7 @@ def report(done, skipped, window):
     for arm in ARMS:
         rows = done[arm]
         lines.append(f"{arm}: {len(rows)} finished in {len({r['session'] for r in rows})} "
-                     f"sessions, {skipped[arm]} without enough later calls")
+                     f"sessions, {skipped[arm]} without a usable transcript or enough later calls")
         if rows:
             lines += [
                 f"  used agy-fast        {mean(rows, 'used'):.0%}",
@@ -248,6 +297,10 @@ def report(done, skipped, window):
     if sent and withheld:
         lines += ["", f"p (use): {p_value(sent, withheld, 'used'):.3f}   "
                       f"p (tokens): {p_value(sent, withheld, 'tokens_per_tool'):.3f}"]
+    unverified = sum(row["unverified"] for row in sent + withheld)
+    if unverified:
+        lines += ["", f"{unverified} decisions of an earlier trial build have no transcript "
+                      "fingerprint, so a replaced transcript would go unnoticed."]
     return "\n".join([*lines, "", verdict(sent, withheld)])
 
 

@@ -10,6 +10,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use super::anchor::TranscriptAnchor;
 use super::streak::transcript_path;
 use crate::utils::fs_utils::{open_append_nofollow, random_hex_bytes};
 
@@ -37,14 +38,15 @@ impl Arm {
     }
 }
 
-/// Appends one decision. `offset` is the end of the transcript at the decision.
+/// Appends one decision. `position` is the end of the transcript at the decision, with
+/// the hashes that show whether the transcript was replaced later.
 pub(super) fn log(
     routing_dir: &Path,
     conversation: &str,
     payload: &Value,
     arm: Arm,
     searches: usize,
-    offset: Option<u64>,
+    position: Option<TranscriptAnchor>,
     started: Instant,
 ) {
     // Beside the routing directory, whose files are deleted after a week.
@@ -61,7 +63,9 @@ pub(super) fn log(
         "arm": match arm { Arm::Sent => "sent", Arm::Withheld => "withheld" },
         "searches": searches,
         "transcriptPath": transcript_path(payload),
-        "offset": offset,
+        "offset": position.map(|p| p.offset),
+        "headHash": position.map(|p| format!("{:016x}", p.head_hash)),
+        "tailHash": position.map(|p| format!("{:016x}", p.tail_hash)),
         "hookUs": u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
     });
     // One write, so that lines of parallel sessions do not mix.
@@ -86,8 +90,23 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let routing = tmp.path().join("routing");
         let payload = json!({"transcriptPath": "/t.jsonl"});
+        let position = TranscriptAnchor {
+            offset: 7,
+            head_hash: 0xa,
+            tail_hash: u64::MAX,
+            dev: 1,
+            ino: 2,
+        };
         for arm in [Arm::Sent, Arm::Withheld] {
-            log(&routing, "conv", &payload, arm, 12, Some(7), Instant::now());
+            log(
+                &routing,
+                "conv",
+                &payload,
+                arm,
+                12,
+                Some(position),
+                Instant::now(),
+            );
         }
         let text = std::fs::read_to_string(tmp.path().join(LOG_FILE))?;
         let rows = text
@@ -100,6 +119,8 @@ mod tests {
             assert_eq!(row["conversationId"], "conv");
             assert_eq!(row["transcriptPath"], "/t.jsonl");
             assert_eq!((&row["searches"], &row["offset"]), (&json!(12), &json!(7)));
+            assert_eq!(row["headHash"], "000000000000000a");
+            assert_eq!(row["tailHash"], "ffffffffffffffff");
         }
         Ok(())
     }

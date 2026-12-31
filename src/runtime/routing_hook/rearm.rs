@@ -46,12 +46,14 @@ struct StepType<'a> {
 
 /// Makes the current end of the transcript the position after which a compaction counts, and
 /// returns it. `None` when it could not be saved: then an old checkpoint still counts.
-pub(super) fn set_baseline(dir: &Path, conversation: &str, payload: &Value) -> Option<u64> {
+pub(super) fn set_baseline(
+    dir: &Path,
+    conversation: &str,
+    payload: &Value,
+) -> Option<TranscriptAnchor> {
     let (mut file, meta) = open_regular_file_sync(transcript_path(payload)?, true).ok()?;
     let anchor = TranscriptAnchor::at(&mut file, &meta, meta.len())?;
-    anchor
-        .save(dir, conversation, EXTENSION)
-        .then_some(anchor.offset)
+    anchor.save(dir, conversation, EXTENSION).then_some(anchor)
 }
 
 pub(super) fn change_since_baseline(dir: &Path, conversation: &str, payload: &Value) -> Change {
@@ -124,7 +126,7 @@ mod tests {
         let old = format!("{{\"type\":\"USER_INPUT\"}}\n{CHECKPOINT}");
         std::fs::write(&path, &old)?;
         assert_eq!(change(), Change::Restarted);
-        assert_eq!(baseline(), u64::try_from(old.len()).ok());
+        assert_eq!(baseline().map(|a| a.offset), u64::try_from(old.len()).ok());
         assert_eq!(change(), Change::None, "the old checkpoint must not count");
 
         let grown = format!("{old}{{\"type\":\"GENERIC\"}}\n{CHECKPOINT}");

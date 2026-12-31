@@ -102,6 +102,16 @@ class IdentityTest(unittest.TestCase):
             "echo 'run; agy-fast --cli search'": False,
             "agy-fast-mcp doctor": False,
             "echo 'unclosed": False,
+            "agy-fast mcp --cli search --text x": True,
+            "agy-fast-mcp mcp --cli search --text x": False,
+            "agy-fast --cli": False,
+            "agy-fast --cli --help": False,
+            "agy-fast --cli unknown": False,
+            "agy-fast --cli search --help": False,
+            "agy-fast --cli outline -h; agy-fast --cli pack a.rs": True,
+            "agy-fast --cli search --text --help": True,
+            "agy-fast --cli check -- cargo --help": True,
+            "agy-fast --cli search --text x | grep -h y": True,
             "agy-fast \\\n  --cli search --text foo": True,
             "agy-fast \\\r\n  --cli search --text foo": True,
             "agy-fast\n--cli search": False,
@@ -127,6 +137,32 @@ class LoadTest(unittest.TestCase):
             self.assertEqual([r["used"] for r in done["sent"]], [False])
             self.assertEqual((done["withheld"], skipped), ([], {"sent": 0, "withheld": 2}))
             self.assertIn("Not enough data", trial.report(done, skipped, 1))
+
+
+    def test_skips_a_replaced_transcript(self):
+        # The hash of the Rust side, so that both keep the same function.
+        self.assertEqual(trial.fnv1a64(b"a"), "af63dc4c8601ec8c")
+        with tempfile.TemporaryDirectory() as tmp:
+            transcript, log = Path(tmp, "t.jsonl"), Path(tmp, "log.jsonl")
+            before = (json.dumps(turn(SHELL)) + "\n").encode() * 3
+            after = (json.dumps(turn(FAST)) + "\n").encode()
+            row = {"arm": "sent", "transcriptPath": str(transcript), "offset": len(before),
+                   "headHash": trial.fnv1a64(before[:64]), "tailHash": trial.fnv1a64(before[-64:])}
+            log.write_text(json.dumps(row) + "\n", encoding="utf-8")
+            for content, finished in (
+                (before + after, 1),
+                (b"x" + before[1:] + after, 0),
+                (before[:-2] + b" \n" + after, 0),
+                (before[:-9], 0),
+            ):
+                transcript.write_bytes(content)
+                done, skipped = trial.load(log, 1)
+                self.assertEqual((len(done["sent"]), skipped["sent"]), (finished, 1 - finished))
+            self.assertNotIn("fingerprint", trial.report(done, skipped, 1))
+            del row["headHash"], row["tailHash"]
+            log.write_text(json.dumps(row) + "\n", encoding="utf-8")
+            transcript.write_bytes(before + after)
+            self.assertIn("1 decisions of an earlier", trial.report(*trial.load(log, 1), 1))
 
 
 class VerdictTest(unittest.TestCase):

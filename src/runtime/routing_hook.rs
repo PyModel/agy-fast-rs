@@ -554,8 +554,8 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
         let withheld = arm == Some(trial::Arm::Withheld);
         let marker = if withheld { trial::WITHHELD } else { REMINDED };
         // Use the compaction up first. If that fails, the same one could allow another reminder.
-        let offset = rearm::set_baseline(dir, conversation, payload);
-        if t.reminders >= MAX_REMINDERS && offset.is_none() {
+        let position = rearm::set_baseline(dir, conversation, payload);
+        if t.reminders >= MAX_REMINDERS && position.is_none() {
             return EMPTY.into();
         }
         // Record the reminder before showing it, so a failed write cannot repeat it every call.
@@ -563,7 +563,7 @@ fn pre_invocation(payload: &Value, conversation: &str, started: Instant) -> Stri
             return EMPTY.into();
         }
         if let Some(arm) = arm {
-            trial::log(dir, conversation, payload, arm, t.since, offset, started);
+            trial::log(dir, conversation, payload, arm, t.since, position, started);
         }
         if withheld {
             return EMPTY.into();
