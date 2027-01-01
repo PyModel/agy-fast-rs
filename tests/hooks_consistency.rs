@@ -48,7 +48,12 @@ fn hooks_json_entries_share_identical_posix_binary_lookup_preamble() -> TestResu
     let session_start = hook_command(&root, "/agy-fast-snapshot/SessionStart/0")?;
     let post_tool_use = hook_command(&root, "/agy-fast-routing/PostToolUse/0/hooks/0")?;
     let pre_invocation = hook_command(&root, "/agy-fast-routing/PreInvocation/0")?;
+    let pre_tool_use = hook_command(&root, "/agy-fast-routing/PreToolUse/0/hooks/0")?;
 
+    assert_eq!(
+        pre_tool_use, pre_invocation,
+        "PreToolUse and PreInvocation routing hooks must stay identical"
+    );
     assert_eq!(
         post_tool_use, pre_invocation,
         "PostToolUse and PreInvocation routing hooks must stay identical"
@@ -81,6 +86,7 @@ fn hooks_json_commands_pass_posix_sh_syntax_check() -> TestResult {
         ("SessionStart", "/agy-fast-snapshot/SessionStart/0"),
         ("PostToolUse", "/agy-fast-routing/PostToolUse/0/hooks/0"),
         ("PreInvocation", "/agy-fast-routing/PreInvocation/0"),
+        ("PreToolUse", "/agy-fast-routing/PreToolUse/0/hooks/0"),
     ] {
         let cmd = hook_command(&root, pointer)?;
         let out = std::process::Command::new("sh")

@@ -1,32 +1,33 @@
-use std::collections::HashSet;
-use std::ffi::OsStr;
-use std::io::{ErrorKind, Write};
+//! The `.git/info/exclude` lines that hid the `GEMINI.md` files of earlier versions.
+
+use std::ffi::{OsStr, OsString};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
 
-use tempfile::Builder as TempFileBuilder;
-
-use crate::utils::exec_utils::{ExecOptions, exec_binary_async, with_non_interactive_git_env};
+use crate::phase2::installer::agy_cli::spawn_and_capture;
+use crate::utils::exec_utils::with_non_interactive_git_env;
 use crate::utils::fs_utils::{
-    HARDENED_GIT_CONFIG_ARGS, read_regular_file_nofollow_bounded, resolve_path,
+    GITDIR_RE, HARDENED_GIT_CONFIG_ARGS, read_regular_file_nofollow_bounded, relative_path,
+    resolve_path, to_posix_path,
 };
 use crate::utils::session_workspace::canonicalize_dir_sync;
 
-use super::claims::{is_file_of_user, is_in_index};
 use super::{
-    ExcludeEntryResult, GIT_CHECK_TIMEOUT_MS, GITDIR_RE, SWARM_RULES_EXCLUDE_END,
-    SWARM_RULES_EXCLUDE_START, SWARM_RULES_GIT_META_MAX_BYTES, SWARM_RULES_TARGET_MAX_BYTES,
-    SwarmRulesTrackedEntry, find_marked_span, has_unsafe_control_chars, is_invalid_optional_entry,
-    is_real_dir, is_valid_git_head, path_compare_key, strip_marked_block, upsert_marked_block,
+    ManagedExclusion, SWARM_RULES_END_MARKER, SWARM_RULES_EXCLUDE_END, SWARM_RULES_EXCLUDE_START,
+    SWARM_RULES_GIT_META_MAX_BYTES, SWARM_RULES_START_MARKER, find_marked_span,
+    has_unsafe_control_chars, is_real_dir, is_valid_git_head, path_compare_key, strip_marked_block,
 };
 
-pub(super) struct GitRepoInfo {
-    pub(super) repo_root: PathBuf,
-    pub(super) git_common_dir: PathBuf,
+struct GitRepoInfo {
+    repo_root: PathBuf,
+    git_common_dir: PathBuf,
     /// Not a linked worktree.
     is_main_worktree: bool,
 }
 
-pub(super) fn resolve_git_repo_info_sync(workspace_dir: &Path) -> Option<GitRepoInfo> {
+fn resolve_git_repo_info_sync(workspace_dir: &Path) -> Option<GitRepoInfo> {
     // Avoid re-parsing an already-canonical path through string-based resolution, which
     // trims trailing whitespace from valid directory names and loses the repository.
     let mut current = if workspace_dir.is_absolute() {
@@ -112,98 +113,6 @@ pub(super) fn resolve_git_repo_info_sync(workspace_dir: &Path) -> Option<GitRepo
     None
 }
 
-pub(super) async fn resolve_git_repo_info(workspace_dir: &Path) -> Option<GitRepoInfo> {
-    let ws = workspace_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || resolve_git_repo_info_sync(&ws))
-        .await
-        .ok()
-        .flatten()
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum TrackedState {
-    Tracked,
-    Untracked,
-    Unknown,
-}
-
-pub(super) async fn is_git_tracked_file(repo_root: &Path, rel_posix: &str) -> TrackedState {
-    let opts = ExecOptions {
-        cwd: Some(repo_root.to_path_buf()),
-        timeout_ms: Some(GIT_CHECK_TIMEOUT_MS),
-        max_output_bytes: Some(4096),
-        env: Some(with_non_interactive_git_env(None)),
-        cancel: None,
-    };
-    let mut args: Vec<String> = HARDENED_GIT_CONFIG_ARGS
-        .iter()
-        .map(|&s| s.to_owned())
-        .collect();
-    args.extend([
-        "-C".to_owned(),
-        repo_root.to_string_lossy().into_owned(),
-        "ls-files".to_owned(),
-        "--error-unmatch".to_owned(),
-        "--".to_owned(),
-        rel_posix.to_owned(),
-    ]);
-    let res = exec_binary_async("git", &args, &opts).await;
-    if res.error.is_none() && !res.timed_out {
-        if res.exit_code == Some(0) {
-            return TrackedState::Tracked;
-        }
-        if res.exit_code == Some(1) {
-            return TrackedState::Untracked;
-        }
-    }
-    TrackedState::Unknown
-}
-
-fn stage_file(file_path: &Path, content: &str) -> std::io::Result<tempfile::NamedTempFile> {
-    let dir = file_path.parent().unwrap_or_else(|| Path::new("."));
-    let base = file_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    let existing_perms = std::fs::symlink_metadata(file_path)
-        .ok()
-        .filter(|meta| !meta.file_type().is_symlink() && meta.is_file())
-        .map(|meta| meta.permissions());
-    let mut tmp = TempFileBuilder::new()
-        .prefix(&format!(".{base}."))
-        .suffix(".tmp")
-        .tempfile_in(dir)?;
-    tmp.write_all(content.as_bytes())?;
-    if let Some(perms) = existing_perms {
-        let _ = tmp.as_file().set_permissions(perms);
-    }
-    Ok(tmp)
-}
-
-pub(super) fn write_file_atomically_sync(file_path: &Path, content: &str) -> std::io::Result<()> {
-    let tmp = stage_file(file_path, content)?;
-    tmp.persist(file_path).map(|_| ()).map_err(|e| e.error)
-}
-
-/// The state lock coordinates our own writers, but editors do not take that lock.
-pub(super) fn write_rules_if_unchanged(
-    path: &Path,
-    previous: Option<&str>,
-    content: &str,
-) -> std::io::Result<()> {
-    let tmp = stage_file(path, content)?;
-    if let Some(previous) = previous {
-        let current =
-            read_regular_file_nofollow_bounded(path, super::ANTIGRAVITY_RULE_CAP_BYTES, false)?;
-        if current != previous.as_bytes() {
-            return Err(std::io::Error::other("workspace rules changed during sync"));
-        }
-        tmp.persist(path).map(|_| ()).map_err(|e| e.error)
-    } else {
-        tmp.persist_noclobber(path).map(|_| ()).map_err(|e| e.error)
-    }
-}
-
 /// Why [`try_lock_git_exclude`] did not take the lock of a repository.
 #[derive(Debug)]
 pub(crate) enum GitExcludeLockError {
@@ -237,152 +146,35 @@ pub(crate) fn try_lock_git_exclude(
     }
 }
 
-pub(crate) fn lock_git_exclude(path: &Path) -> Option<crate::utils::fs_utils::HeldFileLock> {
-    try_lock_git_exclude(path).ok()
-}
-
-pub(super) fn exclude_target(common_dir: &Path, rel: &str) -> ExcludeEntryResult {
-    ExcludeEntryResult {
-        exclude_path: common_dir.join("info/exclude"),
-        entry: format!("/{}", rel.trim_start_matches('/')),
-        added: false,
-    }
-}
-
-/// Recover a missing registration without adding an exclusion for a user's own file.
-pub(super) fn managed_exclude_entry(target: &ExcludeEntryResult) -> bool {
-    find_managed_exclude_entry(target) == Some(true)
-}
-
-/// Whether the managed lines have the entry. `None` when the exclude file cannot be read.
-pub(super) fn find_managed_exclude_entry(target: &ExcludeEntryResult) -> Option<bool> {
-    let git_dir = target.exclude_path.parent().and_then(Path::parent)?;
-    if is_missing_path(&target.exclude_path.to_string_lossy()) && is_valid_git_head(git_dir) {
-        return Some(false);
-    }
+/// Whether the managed lines of the exclude file have the entry.
+///
+/// # Errors
+///
+/// Fails when the file cannot be read, or has managed lines that are not clear.
+fn has_managed_line(target: &ManagedExclusion) -> std::io::Result<bool> {
     if !is_safe_git_exclude_path(&target.exclude_path) {
-        return None;
+        return Ok(false);
     }
     let raw = read_regular_file_nofollow_bounded(
         &target.exclude_path,
-        SWARM_RULES_TARGET_MAX_BYTES,
+        crate::phase2::installer::MAX_CONFIG_FILE_BYTES,
         false,
-    )
-    .ok()?;
-    let text = std::str::from_utf8(&raw).ok()?;
+    );
+    let raw = match raw {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        raw => raw?,
+    };
+    if memchr::memmem::find(&raw, SWARM_RULES_EXCLUDE_START.as_bytes()).is_none() {
+        return Ok(false);
+    }
+    let text = std::str::from_utf8(&raw)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let span = find_marked_span(text, SWARM_RULES_EXCLUDE_START, SWARM_RULES_EXCLUDE_END);
-    Some(span.is_some_and(|(start, end)| {
+    Ok(span.is_some_and(|(start, end)| {
         text[start..end]
             .lines()
             .any(|line| line.trim() == target.entry)
     }))
-}
-
-pub(super) fn ensure_git_info_exclude_entry_sync(
-    git_common_dir: &Path,
-    rel_posix_path: &str,
-) -> Option<ExcludeEntryResult> {
-    if has_unsafe_control_chars(rel_posix_path) {
-        return None;
-    }
-    if !is_real_dir(git_common_dir) {
-        return None;
-    }
-    let ExcludeEntryResult {
-        exclude_path,
-        entry,
-        ..
-    } = exclude_target(git_common_dir, rel_posix_path);
-    let info_dir = git_common_dir.join("info");
-
-    match std::fs::symlink_metadata(&info_dir) {
-        Ok(info_meta) => {
-            if info_meta.file_type().is_symlink() || !info_meta.is_dir() {
-                return None;
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            match std::fs::create_dir(&info_dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                Err(_) => return None,
-            }
-            if !is_real_dir(&info_dir) {
-                return None;
-            }
-        }
-        Err(_) => return None,
-    }
-
-    let existing = match std::fs::symlink_metadata(&exclude_path) {
-        Ok(ex_meta) => {
-            if ex_meta.file_type().is_symlink() || !ex_meta.is_file() {
-                return None;
-            }
-            let bytes = read_regular_file_nofollow_bounded(
-                &exclude_path,
-                SWARM_RULES_TARGET_MAX_BYTES,
-                false,
-            )
-            .ok()?;
-            Some(String::from_utf8(bytes).ok()?)
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => None,
-        Err(_) => return None,
-    };
-
-    if let Some(ref text) = existing {
-        let lines: HashSet<&str> = text.lines().map(str::trim).collect();
-        if lines.contains(entry.as_str()) {
-            return Some(ExcludeEntryResult {
-                exclude_path,
-                entry,
-                added: false,
-            });
-        }
-    }
-
-    let mut managed: Vec<String> = Vec::new();
-    if let Some(ref text) = existing
-        && let Some((start, end)) =
-            find_marked_span(text, SWARM_RULES_EXCLUDE_START, SWARM_RULES_EXCLUDE_END)
-    {
-        let body = text
-            .get(start + SWARM_RULES_EXCLUDE_START.len()..end - SWARM_RULES_EXCLUDE_END.len())
-            .unwrap_or("");
-        managed = body
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
-    }
-    if !managed.contains(&entry) {
-        managed.push(entry.clone());
-    }
-    let mut block_lines = Vec::with_capacity(managed.len() + 2);
-    block_lines.push(SWARM_RULES_EXCLUDE_START.to_owned());
-    block_lines.extend(managed);
-    block_lines.push(SWARM_RULES_EXCLUDE_END.to_owned());
-    let block = block_lines.join("\n");
-
-    let upserted = upsert_marked_block(
-        existing.as_deref(),
-        &block,
-        SWARM_RULES_EXCLUDE_START,
-        SWARM_RULES_EXCLUDE_END,
-    );
-    if upserted.changed {
-        if !is_real_dir(&info_dir) || is_invalid_optional_entry(&exclude_path, false) {
-            return None;
-        }
-        write_file_atomically_sync(&exclude_path, &upserted.content).ok()?;
-    }
-    Some(ExcludeEntryResult {
-        exclude_path,
-        entry,
-        added: true,
-    })
 }
 
 /// Removes one entry of the managed block, and the block with its last entry.
@@ -435,31 +227,6 @@ pub(crate) fn is_safe_git_exclude_path(exclude_path: &Path) -> bool {
         .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
 }
 
-/// Returns false if cleanup must retry this entry.
-pub(super) fn remove_git_info_exclude_entry_sync(added: &ExcludeEntryResult) -> bool {
-    if !is_safe_git_exclude_path(&added.exclude_path) {
-        return !path_present_or_unreadable(&added.exclude_path);
-    }
-    let Ok(bytes) = read_regular_file_nofollow_bounded(
-        &added.exclude_path,
-        SWARM_RULES_TARGET_MAX_BYTES,
-        false,
-    ) else {
-        return false;
-    };
-    let Ok(text) = String::from_utf8(bytes) else {
-        return false;
-    };
-    let (changed, next) = strip_exclude_entry(&text, &added.entry);
-    !changed
-        || (is_safe_git_exclude_path(&added.exclude_path)
-            && write_file_atomically_sync(&added.exclude_path, &next).is_ok())
-}
-
-fn is_missing_path(path: &str) -> bool {
-    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
-}
-
 fn path_present_or_unreadable(path: &Path) -> bool {
     !std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound)
 }
@@ -507,52 +274,80 @@ fn main_worktree_of(git_common_dir: &Path) -> MainWorktree {
     found
 }
 
+/// How long a cleanup waits for Git: for each answer, and for all of them together.
+#[derive(Clone, Copy)]
+pub(crate) struct GitWait {
+    each: Duration,
+    until: Option<Instant>,
+}
+
+impl GitWait {
+    pub(crate) const fn each(each: Duration) -> Self {
+        Self { each, until: None }
+    }
+
+    /// Ends the wait after `total`, counted from now. Every later answer is unclear.
+    pub(crate) fn within(self, total: Duration) -> Self {
+        Self {
+            until: Instant::now().checked_add(total),
+            ..self
+        }
+    }
+
+    fn left(self) -> Duration {
+        self.until.map_or(self.each, |until| {
+            self.each
+                .min(until.saturating_duration_since(Instant::now()))
+        })
+    }
+}
+
 /// Whether the exclusion hides `file`, in the worktree at `root`, for agy-fast: the file has the
 /// managed block and Git does not track it. The line may not hide a file of the user.
-fn needs_exclusion(root: &Path, file: &Path) -> bool {
-    path_present_or_unreadable(file) && !is_file_of_user(file) && !is_in_index(root, file)
+fn needs_exclusion(root: &Path, file: &Path, git_wait: GitWait) -> bool {
+    path_present_or_unreadable(file)
+        && !is_file_of_user(file)
+        && is_in_index(root, file, git_wait) != Some(true)
 }
 
-pub(crate) fn has_live_worktree_using_exclude_entry(exclude_path: &Path, entry: &str) -> bool {
-    has_worktree_file(exclude_path, entry, None, needs_exclusion)
-}
-
-/// The root of the main worktree, if `file` is in it. The Git folder does not always name it, for
-/// example after `git init --separate-git-dir`.
-fn main_worktree_with(file: &Path) -> Option<PathBuf> {
-    resolve_git_repo_info_sync(file.parent()?)
-        .filter(|info| info.is_main_worktree)
-        .map(|info| info.repo_root)
-}
-
-/// Whether another worktree than the one of `own_file` needs the exclusion.
-pub(super) fn has_other_worktree_using_exclude_entry(
-    target: &ExcludeEntryResult,
-    own_file: &Path,
-) -> bool {
-    let main = main_worktree_with(own_file);
-    is_needed_elsewhere(&target.exclude_path, &target.entry, own_file, main)
-}
-
-/// The same after the cleanup of `file`. The record of the other file, of this Gemini home or of
-/// another one, then removes the line. Without a known main worktree, only the linked ones count.
-pub(crate) fn is_needed_after_cleanup(exclude_path: &Path, entry: &str, file: &Path) -> bool {
-    let main = main_worktree_with(file).or_else(|| file.parent().map(Path::to_path_buf));
-    is_needed_elsewhere(exclude_path, entry, file, main)
-}
-
-/// A worktree on a volume that is away counts, because its file comes back with the volume. Its root
-/// is then missing, or an empty mount point without `.git`.
-fn is_needed_elsewhere(
+/// Whether the exclusion covers a file in a worktree. `gone_file` is the missing file of its record.
+pub(crate) fn has_live_worktree_using_exclude_entry(
     exclude_path: &Path,
     entry: &str,
-    own_file: &Path,
-    main: Option<PathBuf>,
+    gone_file: Option<&Path>,
+    git_wait: GitWait,
 ) -> bool {
-    let own = path_compare_key(&own_file.to_string_lossy());
+    let main = gone_file.and_then(main_worktree_for);
+    has_worktree_file(exclude_path, entry, main, |root, file| {
+        needs_exclusion(root, file, git_wait)
+    })
+}
+
+/// The root of the main worktree, from a `file` in it. The Git folder does not always name it, for
+/// example after `git init --separate-git-dir`. Without a known one, the folder of `file` takes its
+/// place, and only the linked worktrees count.
+fn main_worktree_for(file: &Path) -> Option<PathBuf> {
+    let dir = file.parent()?;
+    let main = resolve_git_repo_info_sync(dir).filter(|info| info.is_main_worktree);
+    Some(main.map_or_else(|| dir.to_path_buf(), |info| info.repo_root))
+}
+
+/// Whether another worktree needs the exclusion after the cleanup of `file`. The record of the other
+/// file, of this Gemini home or of another one, then removes the line.
+///
+/// A worktree on a volume that is away counts, because its file comes back with the volume. Its root
+/// is then missing, or an empty mount point without `.git`.
+pub(crate) fn is_needed_after_cleanup(
+    exclude_path: &Path,
+    entry: &str,
+    file: &Path,
+    git_wait: GitWait,
+) -> bool {
+    let main = main_worktree_for(file);
+    let own = path_compare_key(&file.to_string_lossy());
     has_worktree_file(exclude_path, entry, main, |root, file| {
         path_compare_key(&file.to_string_lossy()) != own
-            && (needs_exclusion(root, file)
+            && (needs_exclusion(root, file, git_wait)
                 || (!path_present_or_unreadable(&root.join(".git"))
                     && (path_present_or_unreadable(root) || !is_deleted_dir(root))))
     })
@@ -648,216 +443,155 @@ fn has_worktree_file(
     false
 }
 
-/// What the disk says about the workspace of a tracked entry.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Workspace {
-    /// The folder or its rules file is there, or cannot be inspected.
-    Present,
-    /// The folder is gone and its parent still holds something else: somebody deleted it.
-    Deleted,
-    /// The folder is gone together with its parent, or the parent is empty. A volume that is
-    /// away looks like this, and the workspace comes back with it.
-    Unreachable,
-}
-
-fn workspace_on_disk(entry: &SwarmRulesTrackedEntry) -> Workspace {
-    if !(is_missing_path(&entry.workspace_dir) && is_missing_path(&entry.file_path)) {
-        return Workspace::Present;
-    }
-    if is_deleted_dir(Path::new(&entry.workspace_dir)) {
-        Workspace::Deleted
-    } else {
-        Workspace::Unreachable
-    }
-}
-
-/// Whether the missing `dir` was deleted: its parent still holds something else.
-fn is_deleted_dir(dir: &Path) -> bool {
+/// Whether the missing `dir` was deleted: its parent still holds something else. Without that, the
+/// volume that holds `dir` can be away.
+pub(crate) fn is_deleted_dir(dir: &Path) -> bool {
     dir.parent()
         .and_then(|parent| std::fs::read_dir(parent).ok())
         .is_some_and(|mut listing| matches!(listing.next(), Some(Ok(_))))
 }
 
-/// Drops the tracked entries that have nothing left to clean, and removes any managed
-/// `.git/info/exclude` lines that no surviving entry or `protected_exclude` still references.
+/// The managed exclusion that covers `file` now. A record does not always name it, because another
+/// worktree or another home can add the line after the last session of the record.
 ///
-/// An entry goes when its workspace was deleted, or when it only holds an exclusion that can
-/// now be removed. An entry whose workspace is unreachable stays, because a missing folder is
-/// no proof that its rules file is gone: only when more than `room` entries would remain do
-/// the oldest unreachable ones, which are last in the list, make way for a new workspace.
-pub(super) fn prune_stale_tracked_entries_sync(
-    entries: Vec<SwarmRulesTrackedEntry>,
-    protected_exclude: Option<(&str, &str)>,
-    room: usize,
-) -> Vec<SwarmRulesTrackedEntry> {
-    let (mut surviving, dead): (Vec<_>, Vec<_>) = entries.into_iter().partition(|entry| {
-        !entry.is_exclude_only() && workspace_on_disk(entry) != Workspace::Deleted
-    });
-    release_exclusions(dead, &mut surviving, protected_exclude);
-    // Count after the release: a record whose exclusion could not be removed is back in the list.
-    let mut excess = surviving.len().saturating_sub(room);
-    if excess == 0 {
-        return surviving;
-    }
-    let mut evicted = Vec::new();
-    let mut kept = Vec::with_capacity(surviving.len());
-    for entry in surviving.into_iter().rev() {
-        if excess > 0
-            && !entry.is_exclude_only()
-            && workspace_on_disk(&entry) == Workspace::Unreachable
-        {
-            excess -= 1;
-            evicted.push(entry);
-        } else {
-            kept.push(entry);
-        }
-    }
-    kept.reverse();
-    release_exclusions(evicted, &mut kept, protected_exclude);
-    kept
-}
-
-/// Removes the exclusion of each dead entry that no surviving entry or `protected_exclude`
-/// still references. A dead entry whose exclusion stays in place returns to `surviving`.
-fn release_exclusions(
-    dead: Vec<SwarmRulesTrackedEntry>,
-    surviving: &mut Vec<SwarmRulesTrackedEntry>,
-    protected_exclude: Option<(&str, &str)>,
-) {
-    if dead.is_empty() {
-        return;
-    }
-    let mut kept_excludes: HashSet<(String, String)> = surviving
-        .iter()
-        .filter_map(|e| {
-            let ep = e.exclude_path.as_deref()?;
-            let ee = e.exclude_entry.as_deref()?.trim();
-            (!ep.is_empty() && !ee.is_empty()).then(|| (path_compare_key(ep), ee.to_owned()))
-        })
-        .collect();
-    if let Some((ep, ee)) = protected_exclude {
-        let trimmed = ee.trim();
-        if !ep.is_empty() && !trimmed.is_empty() {
-            kept_excludes.insert((path_compare_key(ep), trimmed.to_owned()));
-        }
-    }
-    for entry in dead {
-        let (Some(ep), Some(ee)) = (
-            entry.exclude_path.as_deref(),
-            entry.exclude_entry.as_deref(),
-        ) else {
-            continue;
-        };
-        let trimmed = ee.trim();
-        if ep.is_empty() || trimmed.is_empty() {
-            continue;
-        }
-        let key = (path_compare_key(ep), trimmed.to_owned());
-        if kept_excludes.insert(key) {
-            let exclude_path = PathBuf::from(ep);
-            if !path_present_or_unreadable(&exclude_path) {
-                continue;
-            }
-            let guard = lock_git_exclude(&exclude_path);
-            if guard.is_none()
-                || has_live_worktree_using_exclude_entry(&exclude_path, trimmed)
-                || !remove_git_info_exclude_entry_sync(&ExcludeEntryResult {
-                    exclude_path,
-                    entry: trimmed.to_owned(),
-                    added: false,
-                })
-            {
-                // Keep one owner for a later retry, including during transient read/write errors.
-                surviving.push(entry);
-            }
-        }
+/// # Errors
+///
+/// Names the exclude file when it does not show whether the line is there.
+pub(crate) fn managed_exclusion_of(
+    file: &Path,
+) -> Result<Option<ManagedExclusion>, (PathBuf, std::io::Error)> {
+    let Some((parent, name)) = file.parent().zip(file.file_name()) else {
+        return Ok(None);
+    };
+    let dir = canonicalize_dir_sync(parent);
+    let Some(info) = resolve_git_repo_info_sync(&dir) else {
+        return Ok(None);
+    };
+    let rel = relative_path(&info.repo_root, &dir.join(name));
+    let target = ManagedExclusion {
+        exclude_path: info.git_common_dir.join("info/exclude"),
+        entry: format!("/{}", to_posix_path(&rel).trim_start_matches('/')),
+    };
+    match has_managed_line(&target) {
+        Ok(is_there) => Ok(is_there.then_some(target)),
+        Err(cause) => Err((target.exclude_path, cause)),
     }
 }
 
-/// Ensures `rel_posix_path` is listed inside `<git_common_dir>/info/exclude`.
-pub async fn ensure_git_info_exclude_entry(
-    git_common_dir: &Path,
-    rel_posix_path: &str,
-) -> Option<ExcludeEntryResult> {
-    let common = git_common_dir.to_path_buf();
-    let rel = rel_posix_path.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let _guard = lock_git_exclude(&common.join("info/exclude"))?;
-        ensure_git_info_exclude_entry_sync(&common, &rel)
+/// Whether the repository around `file` tracks it. `None` when that is not clear, for example because
+/// Git is missing, refuses the repository or takes too long.
+pub(crate) fn is_tracked_by_git(file: &Path, git_wait: GitWait) -> Option<bool> {
+    // Not `canonicalize_dir_sync`: it drops a space at the end, which is a valid part of a name.
+    let dir = std::fs::canonicalize(file.parent()?).ok()?;
+    let Some(info) = resolve_git_repo_info_sync(&dir) else {
+        let has_git = |dir: &Path| path_present_or_unreadable(&dir.join(".git"));
+        return (!dir.ancestors().any(has_git)).then_some(false);
+    };
+    is_in_index(&info.repo_root, &dir.join(file.file_name()?), git_wait)
+}
+
+/// Whether what is at `path` cannot be the file of agy-fast: no regular file, or no managed block.
+fn is_file_of_user(path: &Path) -> bool {
+    const MAX_BYTES: u64 = 64 * 1024 * 1024;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return true;
+    }
+    let find = |raw: &[u8], marker: &str| memchr::memmem::find(raw, marker.as_bytes());
+    read_regular_file_nofollow_bounded(path, MAX_BYTES, false).is_ok_and(|raw| {
+        find(&raw, SWARM_RULES_START_MARKER)
+            .and_then(|start| find(&raw[start..], SWARM_RULES_END_MARKER))
+            .is_none()
     })
-    .await
-    .ok()
-    .flatten()
+}
+
+/// Whether Git tracks `file` in the worktree at `root`. An exclusion does nothing for such a file.
+/// `None` when Git gives no clear answer in time.
+fn is_in_index(root: &Path, file: &Path, git_wait: GitWait) -> Option<bool> {
+    let wait = git_wait.left();
+    if wait.is_zero() {
+        return None;
+    }
+    let rel = file.strip_prefix(root).ok()?;
+    // Git finds a tracked `gemini.md` for `GEMINI.md` where both names are the same file.
+    let is_case_folded = cfg!(any(target_os = "windows", target_os = "macos"));
+    let mut pathspec = OsString::from(if is_case_folded {
+        ":(top,literal,icase)"
+    } else {
+        ":(top,literal)"
+    });
+    pathspec.push(to_posix_path(rel));
+    // A Git hook of another repository can set the variables of Git, such as `GIT_DIR`.
+    let env = with_non_interactive_git_env(None)
+        .into_iter()
+        .filter(|(key, _)| !key.to_ascii_uppercase().starts_with("GIT_"));
+    let mut git = Command::new("git");
+    git.args(HARDENED_GIT_CONFIG_ARGS)
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "--error-unmatch", "--"])
+        .arg(pathspec)
+        .env_clear()
+        .envs(env)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        git.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = spawn_and_capture(&mut git, None, wait, "git").ok()?;
+    // 1 means that no tracked file matches. Any other failure says nothing about the file.
+    match out.status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
+/// Runs Git in `dir` without the Git settings of the developer, and says whether it succeeded.
+#[cfg(test)]
+pub(crate) fn run_git_in(dir: &Path, args: &[&str]) -> std::io::Result<bool> {
+    let env = std::env::vars_os().filter(|(key, _)| {
+        !key.to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+    });
+    let mut git = Command::new("git");
+    git.current_dir(dir).env_clear().envs(env).args(args);
+    for home in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME"] {
+        git.env(home, dir);
+    }
+    Ok(git.env("GIT_CONFIG_NOSYSTEM", "1").status()?.success())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn failed_exclude_cleanup_keeps_one_retry_until_removal_succeeds() -> std::io::Result<()> {
-        let repo = tempfile::tempdir()?;
-        std::fs::write(repo.path().join("HEAD"), "ref: refs/heads/main\n")?;
-        // This Git folder has no main worktree that the exclusion could cover.
-        std::fs::write(repo.path().join("config"), "[core]\n\tbare = true\n")?;
-        let added = ensure_git_info_exclude_entry_sync(repo.path(), "GEMINI.md")
-            .ok_or_else(|| std::io::Error::other("no entry added"))?;
-        let original = std::fs::read(&added.exclude_path)?;
-        let gone = repo.path().join("gone");
-        let entry = SwarmRulesTrackedEntry {
-            workspace_dir: gone.to_string_lossy().into_owned(),
-            file_path: gone.join("GEMINI.md").to_string_lossy().into_owned(),
-            created_file: true,
-            user_file: false,
-            exclude_path: Some(added.exclude_path.to_string_lossy().into_owned()),
-            exclude_entry: Some(added.entry),
-            updated_at: "2026-01-01T00:00:00.000Z".into(),
-        };
-        std::fs::write(&added.exclude_path, [0xff])?;
-        let pending =
-            prune_stale_tracked_entries_sync(vec![entry.clone(), entry.clone()], None, usize::MAX);
-        assert_eq!(pending, [entry]);
-        assert_eq!(std::fs::read(&added.exclude_path)?, [0xff]);
-        std::fs::write(&added.exclude_path, &original)?;
-        let guard = lock_git_exclude(&added.exclude_path)
-            .ok_or_else(|| std::io::Error::other("missing repository lock"))?;
-        let retry = prune_stale_tracked_entries_sync(pending, None, usize::MAX);
-        assert_eq!(retry.len(), 1);
-        assert_eq!(std::fs::read(&added.exclude_path)?, original);
-        drop(guard);
-        assert_eq!(
-            prune_stale_tracked_entries_sync(retry, None, usize::MAX).len(),
-            0
-        );
-        assert_eq!(std::fs::read_to_string(&added.exclude_path)?, "");
-        Ok(())
-    }
+    const WAIT: GitWait = GitWait::each(Duration::from_secs(10));
 
+    #[cfg(unix)]
     #[test]
-    fn a_record_that_returns_for_a_retry_still_lets_an_unreachable_one_make_room()
-    -> std::io::Result<()> {
-        let repo = tempfile::tempdir()?;
-        std::fs::write(repo.path().join("HEAD"), "ref: refs/heads/main\n")?;
-        let added = ensure_git_info_exclude_entry_sync(repo.path(), "GEMINI.md")
-            .ok_or_else(|| std::io::Error::other("no entry added"))?;
-        // Its exclusion cannot be read, so this record of a deleted workspace has to stay.
-        std::fs::write(&added.exclude_path, [0xff])?;
-        let tracked = |dir: &Path, exclude: Option<&ExcludeEntryResult>| SwarmRulesTrackedEntry {
-            workspace_dir: dir.to_string_lossy().into_owned(),
-            file_path: dir.join("GEMINI.md").to_string_lossy().into_owned(),
-            created_file: true,
-            user_file: false,
-            exclude_path: exclude.map(|e| e.exclude_path.to_string_lossy().into_owned()),
-            exclude_entry: exclude.map(|e| e.entry.clone()),
-            updated_at: "2026-01-01T00:00:00.000Z".into(),
-        };
-        let live = tracked(repo.path(), None);
-        let away = tracked(&repo.path().join("away/project"), None);
-        let retry = tracked(&repo.path().join("deleted"), Some(&added));
-
-        let kept =
-            prune_stale_tracked_entries_sync(vec![live.clone(), away, retry.clone()], None, 2);
-        assert_eq!(kept, [live, retry]);
+    fn git_is_asked_about_a_folder_whose_name_ends_with_a_space() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        assert!(run_git_in(tmp.path(), &["init", "-q"])?);
+        for dir in ["plugin", "plugin "] {
+            std::fs::create_dir(tmp.path().join(dir))?;
+            std::fs::write(tmp.path().join(dir).join("hooks.json"), "{}")?;
+        }
+        assert!(run_git_in(
+            tmp.path(),
+            &["add", "-f", "plugin /hooks.json"]
+        )?);
+        let is_tracked = |file: &str| is_tracked_by_git(&tmp.path().join(file), WAIT);
+        assert_eq!(is_tracked("plugin /hooks.json"), Some(true));
+        assert_eq!(is_tracked("plugin/hooks.json"), Some(false));
+        let late = WAIT.within(Duration::ZERO);
+        let file = tmp.path().join("plugin /hooks.json");
+        assert_eq!(is_tracked_by_git(&file, late), None);
         Ok(())
     }
 
@@ -878,25 +612,33 @@ mod tests {
         ))?;
         assert!(!has_live_worktree_using_exclude_entry(
             &exclude,
-            "/GEMINI.md"
+            "/GEMINI.md",
+            None,
+            WAIT
         ));
-        let block = crate::utils::swarm_rules::render_workspace_swarm_rules_block("cli");
+        let block = format!("{SWARM_RULES_START_MARKER}\ncli\n{SWARM_RULES_END_MARKER}\n");
         std::fs::write(main.join("GEMINI.md"), block)?;
         assert!(has_live_worktree_using_exclude_entry(
             &exclude,
-            "/GEMINI.md"
+            "/GEMINI.md",
+            None,
+            WAIT
         ));
         // A bare repository has no main worktree.
         config("[core]\n\tbare = true\n".to_owned())?;
         assert!(!has_live_worktree_using_exclude_entry(
             &exclude,
-            "/GEMINI.md"
+            "/GEMINI.md",
+            None,
+            WAIT
         ));
         // Nothing says where the main worktree is: keep the exclusion.
         config("[core]\n\tbare = false\n".to_owned())?;
         assert!(has_live_worktree_using_exclude_entry(
             &exclude,
-            "/GEMINI.md"
+            "/GEMINI.md",
+            None,
+            WAIT
         ));
         Ok(())
     }
@@ -922,59 +664,31 @@ mod tests {
             try_lock_git_exclude(&exclude),
             Err(GitExcludeLockError::Unusable(..))
         ));
-        assert!(lock_git_exclude(&exclude).is_none());
         assert!(!outside.exists());
         Ok(())
     }
 
     #[test]
-    fn a_changed_or_new_workspace_file_survives_a_stale_write() -> std::io::Result<()> {
-        let repo = tempfile::tempdir()?;
-        let path = repo.path().join("GEMINI.md");
-        std::fs::write(&path, "new note")?;
-        for snapshot in [Some("old note"), None] {
-            assert!(write_rules_if_unchanged(&path, snapshot, "generated").is_err());
-            assert_eq!(std::fs::read_to_string(&path)?, "new note");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_removed_exclude_entry_leaves_the_other_lines() -> std::io::Result<()> {
-        let repo = tempfile::tempdir()?;
-        std::fs::write(repo.path().join("HEAD"), "ref: refs/heads/main\n")?;
-        let info = repo.path().join("info");
-        std::fs::create_dir(&info)?;
-        let exclude = info.join("exclude");
-        for before in ["", "*.log\n", "# mine\n/build\n"] {
-            std::fs::write(&exclude, before)?;
-            let added = ensure_git_info_exclude_entry_sync(repo.path(), "GEMINI.md")
-                .filter(|res| res.added)
-                .ok_or_else(|| std::io::Error::other("no entry added"))?;
-            assert!(std::fs::read_to_string(&exclude)?.contains("/GEMINI.md"));
-            remove_git_info_exclude_entry_sync(&added);
-            assert_eq!(std::fs::read_to_string(&exclude)?, before);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_removed_exclude_entry_leaves_the_other_managed_entries() -> std::io::Result<()> {
-        let repo = tempfile::tempdir()?;
-        std::fs::write(repo.path().join("HEAD"), "ref: refs/heads/main\n")?;
-        let add = |path: &str| {
-            ensure_git_info_exclude_entry_sync(repo.path(), path)
-                .filter(|res| res.added)
-                .ok_or_else(|| std::io::Error::other("no entry added"))
+    fn a_removed_exclude_entry_leaves_the_other_lines() {
+        let block = |entries: &str| {
+            format!("{SWARM_RULES_EXCLUDE_START}\n{entries}{SWARM_RULES_EXCLUDE_END}\n")
         };
-        add("a/GEMINI.md")?;
-        let second = add("b/GEMINI.md")?;
-        remove_git_info_exclude_entry_sync(&second);
-        let text = std::fs::read_to_string(&second.exclude_path)?;
-        assert!(
-            text.contains("/a/GEMINI.md") && !text.contains("/b/GEMINI.md"),
-            "{text}"
+        for before in ["", "*.log\n", "# mine\n/build\n"] {
+            let separator = if before.is_empty() { "" } else { "\n" };
+            let raw = format!("{before}{separator}{}", block("/GEMINI.md\n"));
+            assert_eq!(
+                strip_exclude_entry(&raw, "/GEMINI.md"),
+                (true, before.to_owned())
+            );
+        }
+        let two = block("/a/GEMINI.md\n/b/GEMINI.md\n");
+        assert_eq!(
+            strip_exclude_entry(&two, "/b/GEMINI.md"),
+            (true, block("/a/GEMINI.md\n"))
         );
-        Ok(())
+        assert_eq!(
+            strip_exclude_entry(&two, "/c/GEMINI.md"),
+            (false, two.clone())
+        );
     }
 }

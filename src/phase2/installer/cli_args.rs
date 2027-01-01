@@ -473,7 +473,8 @@ pub fn print_help() {
            --tool-loading eager|lazy     MCP tool loading mode (default eager)\n\
            --profile full|readonly|minimal\n\
            --rules-profile default|compact\n\
-           --spill on|off | --swarm-rules on|off | --telemetry on|off\n\
+           --spill on|off | --telemetry on|off\n\
+           --swarm-rules on|off          Give swarm workers the --cli commands (default on)\n\
            --routing-reminders on|off    Remind long sessions to batch searches and to compact (default on)\n\
            --reset                       (config) Reset persisted config.json preferences\n\
            --json | --tune               (doctor, status, config) JSON output / tuning advice\n\

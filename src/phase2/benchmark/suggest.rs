@@ -261,11 +261,11 @@ pub fn generate_tuning_recommendations_with_telemetry(
                 ),
                 "swarm-low-coverage" if mitigated_swarm => (
                     format!("agy-fast swarm-brief{target_flag}"),
-                    "swarmRules is already enabled; verify workspace GEMINI.md/AGENTS.md includes the agy-fast swarm CLI block and inspect subagent prompts for --cli adoption.".to_owned(),
+                    "swarmRules is already enabled. Run `agy-fast doctor` to check the hook that adds the CLI commands to each assignment. Workers that Antigravity started before the update do not have them.".to_owned(),
                 ),
                 "swarm-low-coverage" => (
                     format!("agy-fast config --swarm-rules on{target_flag}"),
-                    "Enable swarm worker routing guidance so subagents and swarm workers use agy-fast-mcp --cli.".to_owned(),
+                    "Add the agy-fast-mcp --cli commands to the assignment of each new swarm worker.".to_owned(),
                 ),
                 "corrupted-host-args" => {
                     if let Some(tools) = corrupted_tools {
@@ -287,7 +287,7 @@ pub fn generate_tuning_recommendations_with_telemetry(
                         .map_or_else(|| diag.message.clone(), |(head, _)| format!("{head}."))
                 } else if mitigated_swarm {
                     diag.message
-                        .split_once("; workers read the workspace")
+                        .split_once("; workers have no MCP tools")
                         .map_or_else(|| diag.message.clone(), |(head, _)| format!("{head}."))
                 } else {
                     diag.message

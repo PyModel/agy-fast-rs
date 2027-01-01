@@ -511,7 +511,7 @@ agy-fast dashboard --json --days 7</code></pre>
         <section class="doc-section" id="cli-swarms">
           <h2 data-i18n>CLI runner and swarm workers</h2>
           <p data-i18n class="section-desc">
-            Subagents and swarm workers without MCP tools can use the same Rust backend through <code>--cli</code>. <code>agy-fast config --swarm-rules on</code> adds the search, outline, slice and check commands to the workspace <code>GEMINI.md</code>, which swarm workers read. It does not change a <code>GEMINI.md</code> that Git tracks.
+            Subagents and swarm workers without MCP tools can use the same Rust backend through <code>--cli</code>. agy-fast adds the search, outline, slice and check commands to the assignment of each new swarm worker. <code>agy-fast config --swarm-rules off</code> turns this off.
           </p>
           <div class="code-panel">
             <div class="code-wrap">
@@ -584,7 +584,7 @@ agy-fast swarm-brief</code></pre>
                 <tr>
                   <td><code>--swarm-rules</code>, <code>AGY_FAST_SWARM_RULES</code></td>
                   <td><code>on</code> | <code>off</code></td>
-                  <td data-i18n>Give swarm workers the <code>--cli</code> commands through a workspace <code>GEMINI.md</code> that Git does not track</td>
+                  <td data-i18n>Add the <code>--cli</code> commands to the assignment of each new swarm worker</td>
                 </tr>
                 <tr>
                   <td><code>--telemetry</code></td>

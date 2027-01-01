@@ -5,9 +5,8 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use agy_fast::utils::host_compat::{EditsFormatMode, read_saved_edits_format_sync};
 use serde_json::json;
@@ -52,31 +51,6 @@ fn agy(home: &Path) -> Command {
         cmd.env_remove(key);
     }
     cmd
-}
-
-/// Run the session-start hook under `gemini_home` for `workspace`.
-fn session_start(home: &Path, gemini_home: &Path, workspace: &Path) -> TestResult {
-    let mut child = agy(home)
-        .current_dir(workspace)
-        .env("GEMINI_HOME", gemini_home)
-        .env_remove("AGY_FAST_SWARM_RULES")
-        // The hook writes the rules only after `git` shows them untracked, within 350 ms. The `git`
-        // that created the repository answers in time; a cold one on a CI runner may not.
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .arg("session-start")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(
-            json!({ "cwd": workspace.to_string_lossy() })
-                .to_string()
-                .as_bytes(),
-        )?;
-    }
-    assert!(child.wait()?.success());
-    Ok(())
 }
 
 #[test]
@@ -126,7 +100,7 @@ fn d15_saved_preferences_hold_in_an_isolated_gemini_home() -> TestResult {
         "telemetry was on, but nothing was recorded"
     );
 
-    config(&["--edits-format", "string", "--swarm-rules", "on"])?;
+    config(&["--edits-format", "string"])?;
     let env = HashMap::from([
         ("HOME".to_owned(), home.to_string_lossy().into_owned()),
         (
@@ -139,27 +113,6 @@ fn d15_saved_preferences_hold_in_an_isolated_gemini_home() -> TestResult {
         read_saved_edits_format_sync(Some(&env)),
         Some(EditsFormatMode::String)
     );
-    let rules = workspace.join("GEMINI.md");
-    session_start(&home, &acp, &workspace)?;
-    assert!(
-        rules.is_file(),
-        "swarm rules were on, but {rules:?} is missing"
-    );
-
-    // Each home tracks the blocks that it wrote, so one switch-off has to clean them all.
-    config(&["--swarm-rules", "off"])?;
-    assert!(!rules.exists(), "switch-off left {rules:?} behind");
-    session_start(&home, &acp, &workspace)?;
-    assert!(!rules.exists(), "swarm rules came back after switch-off");
-
-    // `uninstall` cleans the rules even when the plugin directory was deleted by hand.
-    config(&["--swarm-rules", "on"])?;
-    session_start(&home, &acp, &workspace)?;
-    assert!(rules.is_file());
-    let out = agy(&home).args(["uninstall", "--no-enable"]).output()?;
-    assert!(out.status.success(), "{out:?}");
-    assert!(!rules.exists(), "uninstall left {rules:?} behind");
-
     // A config with a byte order mark counts too.
     let own = acp.join("cache/agy-fast/config.json");
     fs::write(&own, "\u{feff}{\"telemetry\": false}")?;

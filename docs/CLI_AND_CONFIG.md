@@ -105,13 +105,19 @@ EOF
 
 ## Swarm workers
 
-Antigravity gives Swarm workers no MCP tools, no plugin rules and no startup snapshot. They do read the workspace `GEMINI.md`. With `agy-fast config --swarm-rules on`, each session start keeps a short marked block there that gives workers the `agy-fast-mcp --cli` commands. In a Git repository, a new `GEMINI.md` is added to `.git/info/exclude`. Plan-mode sessions and folders without write access get no block. `agy-fast config --swarm-rules off` and `agy-fast uninstall` remove the blocks.
+Antigravity gives Swarm workers no MCP tools, no plugin rules, no plugin hooks and no startup snapshot. They do get the assignment that the lead writes. When the lead adds a worker, a `PreToolUse` hook puts a short note with the `agy-fast-mcp --cli` commands at the end of that assignment. Antigravity shows the change to the lead. The hook leaves three kinds of calls as they are: a `narrator` or `monitor`, an assignment that already has the commands, and every call in a plan-mode session. `agy-fast config --swarm-rules off` turns the note off, unless `AGY_FAST_SWARM_RULES=on` is set: the variable comes before the saved setting.
+
+After an update from 0.18 or earlier, the first session that is not in plan mode adds the hook to the installed `hooks.json`, and later sessions use it. A `hooks.json` stays as it is when Git tracks it or gives no clear answer. Update a plugin that your team keeps in a repository there. `agy-fast doctor` warns when the hook is missing.
+
+### Blocks from earlier versions
+
+With `--swarm-rules on`, versions up to 0.18 kept the commands in a marked block in the workspace `GEMINI.md`, and added a new `GEMINI.md` to `.git/info/exclude`. agy-fast no longer writes there. The next session in such a workspace removes the block, the exclusion, and the file if agy-fast created it. Plan-mode sessions do not do this, and a folder without write access stays as it is. So does a `GEMINI.md` when Git tracks it or gives no clear answer. `agy-fast config --swarm-rules off` and `agy-fast uninstall` clean every recorded workspace, including files that Git tracks.
 
 When several profiles use the same repository, they coordinate changes to Git exclusions through `agy-fast-swarm-rules.lock` in the shared Git directory. That file and `swarm-rules-state.lock` in the cache directory stay in place after cleanup.
 
 If cleanup cannot finish, the command exits with code 1. This applies to `agy-fast config`, to `agy-fast uninstall`, and to `agy-fast install` and `agy-fast update` with `--swarm-rules off`. The setting is already saved. The message names each path that still has something in place and gives the cause. With `agy-fast config --json`, read it in `swarmRulesCleanupNote`. The other commands have no JSON output. When a later run can finish the cleanup, the message ends with what to repeat. An uninstall removes the `agy-fast` command before it cleans the workspaces. To repeat it, run the `agy-fast-mcp` binary of a release with the same arguments. A `GEMINI.md` that became a symbolic link or a directory is reported once. agy-fast does not write through a link, so it stops tracking the file and leaves the block and its Git exclusion for you to delete. An exclusion that moved with its Git folder, as `git submodule absorbgitdirs` does, is also reported once.
 
-agy-fast tracks up to 200 workspaces per profile. At a session start, a workspace whose folder is missing keeps its record, because the volume that holds it can be away. The record goes when the folder was deleted, which agy-fast concludes when the parent folder still holds something else. Cleanup has to reach a workspace to clean it: if the folder is missing when cleanup runs, the record goes and the block stays in the workspace. When the list is full, the oldest records of unreachable workspaces make room for a new workspace. If none can go, the new workspace gets no block.
+These two commands have to reach a workspace to clean it. If its folder is missing, for example because its volume is away, the record goes and the block stays in the workspace.
 
 ## Routing reminders
 
@@ -209,7 +215,7 @@ Token savings are reported in two strictly separated channels and are never merg
 | `AGY_FAST_INDEX_DISK_CACHE` | Set to `1` on Unix to persist search and CSR call-graph data (`index-cache/`, `graphs/`) across processes. Off by default. Requires an existing private cache directory outside the search root. |
 | `AGY_FAST_STABLE_PREFIX_ONLY` | Set to `1` to omit Git from `session-start`. Subagents skip Git automatically. |
 | `AGY_FAST_SPILL` | Set to `0` / `off` to disable spill files for truncated outputs |
-| `AGY_FAST_SWARM_RULES` | Set to `on` / `off` to control Swarm CLI rule injection in workspace `GEMINI.md` |
+| `AGY_FAST_SWARM_RULES` | Set to `on` / `off` to control the CLI commands in the assignments of Swarm workers (default: `on`) |
 | `AGY_FAST_ROUTING_REMINDERS` | Set to `on` / `off` to control reminders to batch shell searches in long sessions (default `on`) |
 | `AGY_FAST_AUTO_UPDATE` | Control update checks (`auto`, `notify`, `off`; default `auto`) |
 | `AGY_FAST_TELEMETRY`, `AGY_FAST_TOOL_LOADING`, `AGY_FAST_PROFILE`, `AGY_FAST_RULES_PROFILE`, `AGY_FAST_EDITS_FORMAT`, `AGY_FAST_UPDATE_CHANNEL`, `AGY_FAST_UPDATE_INTERVAL_HOURS`, `AGY_FAST_REPO` | Override the saved setting of `config --telemetry`, `--tool-loading`, `--profile`, `--rules-profile`, `--edits-format`, `--channel`, `--interval` and `--repo` |

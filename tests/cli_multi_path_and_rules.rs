@@ -1,5 +1,5 @@
 //! Integration tests for repeatable `--cli search --path` expansion and
-//! tightened `rules/AGENTS.md`, `swarm_rules`, and MCP tool schema descriptions.
+//! tightened `rules/AGENTS.md`, and MCP tool schema descriptions.
 
 #![forbid(unsafe_code)]
 
@@ -11,7 +11,6 @@ use agy_fast::runtime::mcp_server_core::{AgyFastServerOptions, create_agy_fast_s
 use agy_fast::runtime::session_start::MAX_SNAPSHOT_BYTES;
 use agy_fast::utils::exec_utils::busy_retry::CommandBusyRetry;
 use agy_fast::utils::rules_profile::render_compact_plugin_rules;
-use agy_fast::utils::swarm_rules::render_workspace_swarm_rules_block;
 use agy_fast::utils::telemetry::ACTIVE_SEGMENT_NAME;
 use serde_json::{Value, json};
 
@@ -142,12 +141,11 @@ fn cli_search_repeated_path_expands_across_distinct_dirs_and_respects_cap() -> T
 }
 
 #[tokio::test]
-async fn rules_swarm_block_and_schema_descriptions_stay_within_token_budgets() -> TestResult {
+async fn rules_and_schema_descriptions_stay_within_token_budgets() -> TestResult {
     let rules = fs::read_to_string(Path::new(REPO_ROOT).join("rules/AGENTS.md"))?;
     let compact = render_compact_plugin_rules();
-    let swarm_block = render_workspace_swarm_rules_block("agy-fast-mcp --cli");
 
-    // Budget caps against base commit a17fb51 (rules=1468 B, swarm_block=282 B, fixed=2590 B).
+    // Budget caps against base commit a17fb51 (rules=1468 B, fixed=2308 B).
     assert!(rules.len() <= 1_468, "rules grew: {} B", rules.len());
     assert!(
         compact.len() < rules.len(),
@@ -156,14 +154,9 @@ async fn rules_swarm_block_and_schema_descriptions_stay_within_token_budgets() -
         rules.len()
     );
     assert!(
-        swarm_block.len() <= 282,
-        "swarm block grew: {} B",
-        swarm_block.len()
-    );
-    assert!(
-        rules.len() + MAX_SNAPSHOT_BYTES + swarm_block.len() <= 2_590,
+        rules.len() + MAX_SNAPSHOT_BYTES <= 2_308,
         "fixed Turn-0 prompt footprint grew: {} B",
-        rules.len() + MAX_SNAPSHOT_BYTES + swarm_block.len()
+        rules.len() + MAX_SNAPSHOT_BYTES
     );
 
     // P0/P2 routing guidance checks.
@@ -176,14 +169,6 @@ async fn rules_swarm_block_and_schema_descriptions_stay_within_token_budgets() -
     assert!(
         rules.contains("bm25") && rules.contains("impact") && rules.contains("symbol"),
         "{rules}"
-    );
-    assert!(
-        swarm_block.contains("Batch")
-            && swarm_block.contains("agy-fast-mcp --cli")
-            && swarm_block.contains("search ")
-            && swarm_block.contains("bm25")
-            && swarm_block.contains("pack"),
-        "{swarm_block}"
     );
 
     // Measure live MCP tools/list description totals for both array and string edits formats

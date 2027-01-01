@@ -94,6 +94,14 @@ pub(super) fn lock_plugin(
     wait_for_locks(&lock_targets(dst, operation), None, LOCK_WAIT, quiet)
 }
 
+/// Runs `change` on the plugin at `dst` when no other process installs or updates it now.
+pub(super) fn with_free_plugin(dst: &Path, change: impl FnOnce()) {
+    let targets = lock_targets(dst, Operation::Change);
+    if let Ok(_lock) = wait_for_locks(&targets, None, Duration::ZERO, true) {
+        change();
+    }
+}
+
 /// Takes the locks of `targets` that `held` does not have. Returns `None` when it took no lock.
 ///
 /// It takes all of them or none and holds nothing new while it waits, so two processes cannot

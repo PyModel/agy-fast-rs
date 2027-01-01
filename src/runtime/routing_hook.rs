@@ -8,13 +8,15 @@
 //! recent transcript tail shows a consecutive native `read_file` (3+) or `edit_file` (2+) streak.
 //! In a trial build, each compaction allows one more after three reminders, for shell searches only
 //! (`rearm`, `trial`).
-//! The same event carries one notice about a large context (`context_notice`). Every path fails
-//! open with `{}`: a hint must never stop or slow a turn.
+//! The same event carries one notice about a large context (`context_notice`). On `PreToolUse` it gives
+//! new swarm workers the CLI commands (`swarm_brief`). Every path fails open with `{}`: a hint must
+//! never stop or slow a turn.
 
 mod anchor;
 mod prune;
 mod rearm;
 mod streak;
+mod swarm_brief;
 mod trial;
 mod workspace;
 
@@ -651,6 +653,7 @@ pub fn routing_hook_response(payload: Option<&Value>, started: Instant) -> Strin
             EMPTY.into()
         }
         Some("PreInvocation") => pre_invocation(payload, conversation, started),
+        Some("PreToolUse") => swarm_brief::pre_tool_use(payload, started),
         _ => EMPTY.into(),
     }
 }

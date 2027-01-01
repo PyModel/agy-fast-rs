@@ -206,13 +206,16 @@ pub(crate) fn print_doctor_text_report(
         );
     }
     println!("  - SessionStart: {hook_line}");
+    let old_rules = match su("swarmRules", "activeCount") {
+        0 => String::new(),
+        count => format!(" ({count} old GEMINI.md blocks)"),
+    };
     println!(
-        "  - Runtime opts: spill={} ({}f, {}) | swarmRules={} ({}) | routing={} | telemetry={} (24h: {} calls/{} err) | update={} ({}h, {})",
+        "  - Runtime opts: spill={} ({}f, {}) | swarmRules={}{old_rules} | routing={} | telemetry={} (24h: {} calls/{} err) | update={} ({}h, {})",
         on(sb("spillCache", "enabled")),
         su("spillCache", "fileCount"),
         format_byte_size(su("spillCache", "totalBytes")),
         on(sb("swarmRules", "enabled")),
-        su("swarmRules", "activeCount"),
         on(sb("routingReminders", "enabled")),
         on(sb("telemetry", "enabled")),
         su("telemetry", "calls"),
@@ -222,9 +225,11 @@ pub(crate) fn print_doctor_text_report(
         ss("updater", "channel")
     );
 
-    if sb("routingReminders", "enabled") && !sb("routingReminders", "hookInstalled") {
+    if (sb("routingReminders", "enabled") || sb("swarmRules", "enabled"))
+        && !sb("routingReminders", "hookInstalled")
+    {
         println!(
-            "      Warning: routing hook missing from hooks.json; run '{}'.",
+            "      Warning: hooks.json does not run the routing hook on every event; run '{}'.",
             host_files::repair_command(scope)
         );
     }

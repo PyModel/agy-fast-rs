@@ -85,6 +85,7 @@ impl Host {
             "AGY_FAST_TOOL_LOADING",
             "AGY_FAST_TELEMETRY_DIR",
             "AGY_FAST_ROUTING_REMINDERS",
+            "AGY_FAST_SWARM_RULES",
             "AGY_FAST_STABLE_PREFIX_ONLY",
             "AGY_FAST_INVOKED_AS",
             "ANTIGRAVITY_LS_VERSION",
@@ -97,7 +98,6 @@ impl Host {
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("AGY_FAST_AUTO_UPDATE", "off")
-            .env("AGY_FAST_SWARM_RULES", "on")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -209,17 +209,6 @@ fn unreadable_settings_prove_nothing() -> TestResult {
 }
 
 #[test]
-fn a_plan_session_leaves_the_workspace_alone() -> TestResult {
-    let host = Host::new()?;
-    let rules = host.workspace.join("GEMINI.md");
-    host.session_start(PLAN)?;
-    assert!(!rules.exists(), "plan mode wrote {}", rules.display());
-    host.session_start("Fix the bug")?;
-    assert!(rules.exists(), "swarm rules are on for other sessions");
-    Ok(())
-}
-
-#[test]
 fn a_plan_session_that_can_be_refused_gets_no_reminder() -> TestResult {
     let host = Host::new()?;
     // A call from an earlier turn outside plan mode proves no approval.
@@ -238,6 +227,24 @@ fn a_plan_session_that_can_be_refused_gets_no_reminder() -> TestResult {
     host.allow(&RULES)?;
     let reply = host.next_reply(PLAN)?;
     assert!(reply.contains("batch_search"), "{reply}");
+    Ok(())
+}
+
+#[test]
+fn a_plan_session_does_not_change_an_assignment() -> TestResult {
+    let host = Host::new()?;
+    let add_worker = |prompt: &str| {
+        host.hook(
+            "routing-hook",
+            &json!({
+                "hookEventName": "PreToolUse",
+                "lastUserInput": prompt,
+                "toolCall": { "name": "swarm", "args": { "action": "add", "brief": "Fix it." } },
+            }),
+        )
+    };
+    assert_eq!(add_worker(PLAN)?, "{}\n");
+    assert!(add_worker("Fix the bug")?.contains("--cli search"));
     Ok(())
 }
 
@@ -264,63 +271,6 @@ fn doctor_lists_the_rules_that_plan_mode_needs() -> TestResult {
         Value::Null,
         "a home without an agy CLI profile"
     );
-    Ok(())
-}
-
-/// A refused write must leave no Git exclude entry for a file that does not exist.
-#[cfg(unix)]
-#[test]
-fn a_read_only_workspace_gets_no_leftover_exclude_entry() -> TestResult {
-    use std::os::unix::fs::PermissionsExt;
-
-    let host = Host::new()?;
-    let init = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&host.workspace)
-        .env("HOME", &host.home)
-        .status()?;
-    assert!(init.success());
-    let exclude = host.workspace.join(".git").join("info").join("exclude");
-    let before = fs::read_to_string(&exclude).unwrap_or_default();
-
-    fs::set_permissions(&host.workspace, fs::Permissions::from_mode(0o555))?;
-    let bypasses_modes = fs::write(host.workspace.join("probe"), "").is_ok();
-    let run = host.session_start("Fix the bug");
-    fs::set_permissions(&host.workspace, fs::Permissions::from_mode(0o755))?;
-    run?;
-    if bypasses_modes {
-        eprintln!("skipping: this process bypasses directory permissions");
-        return Ok(());
-    }
-    assert!(!host.workspace.join("GEMINI.md").exists());
-    assert_eq!(fs::read_to_string(&exclude).unwrap_or_default(), before);
-    Ok(())
-}
-
-/// Two sessions can start together, and then the other one can add the exclude entry first.
-#[test]
-fn the_record_names_an_exclude_entry_that_another_session_added() -> TestResult {
-    let host = Host::new()?;
-    let init = Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(&host.workspace)
-        .env("HOME", &host.home)
-        .env("USERPROFILE", &host.home)
-        .status()?;
-    assert!(init.success());
-    let info = host.workspace.join(".git").join("info");
-    fs::create_dir_all(&info)?;
-    fs::write(
-        info.join("exclude"),
-        "# agy-fast:swarm-cli:start\n/GEMINI.md\n# agy-fast:swarm-cli:end\n",
-    )?;
-    host.session_start("Fix the bug")?;
-    assert!(host.workspace.join("GEMINI.md").exists());
-    let state: Value = serde_json::from_str(&fs::read_to_string(
-        host.home
-            .join(".gemini/cache/agy-fast/swarm-rules-state.json"),
-    )?)?;
-    assert_eq!(state["entries"][0]["excludeEntry"], "/GEMINI.md", "{state}");
     Ok(())
 }
 

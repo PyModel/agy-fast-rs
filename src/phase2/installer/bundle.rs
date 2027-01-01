@@ -4,14 +4,17 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
 use super::{
     NATIVE_BIN_NAME, RUNTIME_FILES, config, escape_posix_single_quoted, has_control_chars,
-    is_native_mcp_command, native_binary_path, path_exists, to_compare_path, write_file_atomically,
+    is_native_mcp_command, lstat_safe, native_binary_path, path_exists, plugin_lock,
+    to_compare_path, write_file_atomically,
 };
 use crate::utils::fs_utils::{open_regular_file_sync, random_hex_bytes, resolve_path};
+use crate::utils::swarm_rules::{GitWait, is_tracked_by_git};
 
 const EMBEDDED_RULES_AGENTS_MD: &str = include_str!("../../../rules/AGENTS.md");
 const EMBEDDED_HOOKS_JSON: &[u8] = include_bytes!("../../../hooks.json");
@@ -80,18 +83,20 @@ pub const fn embedded_default_rules() -> &'static str {
 /// The named hook that keeps long sessions on agy-fast (`routing-hook`).
 pub const ROUTING_HOOK_NAME: &str = "agy-fast-routing";
 
-/// `PostToolUse` counts shell searches; `PreInvocation` may inject one reminder. Both run on the
-/// critical path of a turn, so they get a short timeout and fail open.
+/// `PostToolUse` counts shell searches, `PreInvocation` may inject one reminder, and `PreToolUse` adds
+/// the CLI commands to the assignment of a swarm worker. All run on the critical path of a turn, so
+/// they get a short timeout and fail open.
 #[must_use]
 pub fn routing_hook_spec(command: &str) -> Value {
     let handler = json!({ "type": "command", "command": command, "timeout": 2 });
     json!({
         "PostToolUse": [{ "matcher": "run_command|call_mcp_tool|mcp_tool|mcp_agy-fast_.*", "hooks": [handler] }],
         "PreInvocation": [handler],
+        "PreToolUse": [{ "matcher": "swarm", "hooks": [handler] }],
     })
 }
 
-/// True when a `hooks.json` runs `routing-hook` on both of its events.
+/// True when a `hooks.json` runs `routing-hook` on all of its events.
 #[must_use]
 pub fn has_routing_hook(hooks: &Map<String, Value>) -> bool {
     let Some(spec) = hooks.get(ROUTING_HOOK_NAME) else {
@@ -102,7 +107,64 @@ pub fn has_routing_hook(hooks: &Map<String, Value>) -> bool {
             .and_then(Value::as_str)
             .is_some_and(|cmd| cmd.contains("routing-hook"))
     };
-    runs("/PostToolUse/0/hooks/0/command") && runs("/PreInvocation/0/command")
+    runs("/PostToolUse/0/hooks/0/command")
+        && runs("/PreInvocation/0/command")
+        && runs_before_swarm(spec)
+}
+
+/// The user can change the matcher of the hook or put other hooks beside it.
+fn runs_before_swarm(spec: &Value) -> bool {
+    let selects_swarm = |group: &Value| match group.get("matcher").and_then(Value::as_str) {
+        None | Some("" | "*") => true,
+        Some(matcher) => {
+            regex::Regex::new(&format!("^(?:{matcher})$")).is_ok_and(|re| re.is_match("swarm"))
+        }
+    };
+    let list = |value: &Value, key: &str| value.get(key).and_then(Value::as_array).cloned();
+    list(spec, "PreToolUse")
+        .into_iter()
+        .flatten()
+        .filter(selects_swarm)
+        .filter_map(|group| list(&group, "hooks"))
+        .flatten()
+        .filter_map(|hook| Some(hook.get("command")?.as_str()?.contains("routing-hook")))
+        .any(|is_ours| is_ours)
+}
+
+/// Adds the events that the `hooks.json` of an installed plugin does not run `routing-hook` on.
+///
+/// The process that installs an update is still the old version. It writes the events that it knows,
+/// so the first session of the new version has to add the others. It leaves a file alone when Git
+/// tracks it or gives no clear answer: a team can share the plugin in its repository.
+pub(crate) fn add_missing_hook_events(plugin_dir: &Path) {
+    let path = plugin_dir.join("hooks.json");
+    let missing = || -> Option<Map<String, Value>> {
+        let mut hooks = config::read_json_safe(&path)?;
+        let spec = hooks.get_mut(ROUTING_HOOK_NAME)?.as_object_mut()?;
+        let command = spec.get("PreInvocation")?.pointer("/0/command")?.as_str()?;
+        let Value::Object(events) = routing_hook_spec(command) else {
+            return None;
+        };
+        let known = spec.len();
+        for (event, handlers) in events {
+            spec.entry(event).or_insert(handlers);
+        }
+        (spec.len() > known).then_some(hooks)
+    };
+    if missing().is_none()
+        || config::copied_plugin_skip_reason(plugin_dir).is_some()
+        || !lstat_safe(&path).is_some_and(|meta| meta.is_file())
+        || is_tracked_by_git(&path, GitWait::each(Duration::from_secs(1))) != Some(false)
+    {
+        return;
+    }
+    plugin_lock::with_free_plugin(plugin_dir, || {
+        // An update can finish before this process has the lock, so read the file again.
+        if let Some(hooks) = missing() {
+            // When this fails, the next session tries again.
+            let _ = write_pretty_json(&path, hooks);
+        }
+    });
 }
 
 #[must_use]
@@ -683,6 +745,29 @@ pub fn apply_native_install_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hook_counts_only_when_it_runs_before_a_swarm_call() {
+        let is_complete = |groups: Value| {
+            let mut spec = routing_hook_spec("agy-fast-mcp routing-hook");
+            spec["PreToolUse"] = groups;
+            has_routing_hook(&Map::from_iter([(ROUTING_HOOK_NAME.to_owned(), spec)]))
+        };
+        let group = |matcher: &str, command: &str| json!({ "matcher": matcher, "hooks": [{ "type": "command", "command": command }] });
+        let ours = "agy-fast-mcp routing-hook";
+        for matcher in ["swarm", "run_command|swarm", ".*", "*", ""] {
+            assert!(is_complete(json!([group(matcher, ours)])), "{matcher:?}");
+        }
+        for matcher in ["run_command", "swarm_x", "("] {
+            assert!(!is_complete(json!([group(matcher, ours)])), "{matcher:?}");
+        }
+        assert!(!is_complete(json!([group("swarm", "other")])));
+        assert!(is_complete(json!([
+            group("swarm", "other"),
+            group("swarm", ours)
+        ])));
+        assert!(!is_complete(json!([])));
+    }
 
     #[test]
     fn sync_staged_dir_rolls_back_atomically_without_stray_temp_files()
