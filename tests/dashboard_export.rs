@@ -49,6 +49,17 @@ fn an_export_replaces_an_existing_file_only_with_force() -> Result<(), Box<dyn s
     );
     assert!(dir.path().join("new/report.html").is_file());
 
+    for args in [&["--export", "new"][..], &["--export", "new", "--force"]] {
+        let folder = run_export(dir.path(), args)?;
+        assert_eq!(folder.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&folder.stderr).contains("new is a folder"));
+    }
+
+    let unnamed = run_export(dir.path(), &["--export", "--force"])?;
+    assert_eq!(unnamed.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&unnamed.stderr).contains("missing value after --export"));
+    assert!(!dir.path().join("--force").exists());
+
     let alone = run_export(dir.path(), &["--force", "--json"])?;
     assert_eq!(alone.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&alone.stderr).contains("--force needs --export"));

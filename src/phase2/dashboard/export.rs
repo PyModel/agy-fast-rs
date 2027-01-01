@@ -56,20 +56,41 @@ pub fn render_offline_export_html(snapshot: &DashboardSnapshot) -> Result<String
 }
 
 fn existing_export_error(output_path: &Path) -> String {
+    if output_path.is_dir() {
+        return format!("{} is a folder. Add a file name.", output_path.display());
+    }
     format!(
         "{} already exists. Choose another path, or add --force to replace it.",
         output_path.display()
     )
 }
 
-/// Fail when `output_path` exists, before the caller does the slow work of a snapshot.
+/// Fail when `output_path` cannot take the export, before the slow work of a snapshot.
 ///
 /// This only saves time. The commit in [`write_offline_export_file`] makes the decision.
-pub(super) fn refuse_existing_export(output_path: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(output_path) {
-        Ok(_) => Err(existing_export_error(output_path)),
-        Err(_) => Ok(()),
+pub(super) fn refuse_existing_export(output_path: &Path, replace: bool) -> Result<(), String> {
+    let occupied = if replace {
+        output_path.is_dir()
+    } else {
+        fs::symlink_metadata(output_path).is_ok()
+    };
+    if occupied {
+        return Err(existing_export_error(output_path));
     }
+    Ok(())
+}
+
+/// Write a new file without an exclusive rename, which exFAT and FAT volumes do not have.
+///
+/// A crash can leave a part of the report here, but never in place of another file.
+fn write_new_file(output_path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = fs::File::create_new(output_path)?;
+    let written = io::Write::write_all(&mut file, bytes);
+    drop(file);
+    if written.is_err() {
+        let _ = fs::remove_file(output_path);
+    }
+    written
 }
 
 /// Atomically write a self-contained offline HTML dashboard to `output_path`.
@@ -101,17 +122,21 @@ fn commit_export(output_path: &Path, bytes: &[u8], replace: bool) -> Result<(), 
     io::Write::write_all(&mut tmp, bytes)
         .map_err(|err| format!("Failed to write export HTML: {err}"))?;
     let committed = if replace {
-        tmp.persist(output_path)
+        tmp.persist(output_path).map(drop).map_err(|err| err.error)
     } else {
-        tmp.persist_noclobber(output_path)
-    };
-    match committed {
-        Ok(_) => Ok(()),
-        Err(err) if !replace && err.error.kind() == io::ErrorKind::AlreadyExists => {
-            Err(existing_export_error(output_path))
+        match tmp.persist_noclobber(output_path) {
+            Ok(_) => Ok(()),
+            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => Err(err.error),
+            Err(_) => write_new_file(output_path, bytes),
         }
-        Err(err) => Err(format!("Failed to finalize export file: {}", err.error)),
-    }
+    };
+    committed.map_err(|err| {
+        if !replace && err.kind() == io::ErrorKind::AlreadyExists {
+            existing_export_error(output_path)
+        } else {
+            format!("Failed to finalize export file: {err}")
+        }
+    })
 }
 
 #[cfg(test)]
@@ -136,6 +161,17 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn the_fallback_writes_only_a_new_file() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("report.html");
+        super::write_new_file(&target, b"first")?;
+        let refused = super::write_new_file(&target, b"second");
+        assert!(refused.is_err_and(|err| err.kind() == std::io::ErrorKind::AlreadyExists));
+        assert_eq!(fs::read_to_string(&target)?, "first");
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_dangling_link_counts_as_an_existing_file() -> Result<(), Box<dyn std::error::Error>> {
@@ -143,7 +179,7 @@ mod tests {
         let target = dir.path().join("report.html");
         std::os::unix::fs::symlink(dir.path().join("missing"), &target)?;
 
-        assert!(super::refuse_existing_export(&target).is_err());
+        assert!(super::refuse_existing_export(&target, false).is_err());
         assert!(commit_export(&target, b"report", false).is_err());
         assert!(fs::symlink_metadata(&target)?.is_symlink());
         Ok(())

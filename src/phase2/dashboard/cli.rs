@@ -143,6 +143,10 @@ fn parse_cli_args(args: &[String]) -> Result<DashboardCliArgs, String> {
             }
             "--export" => {
                 let val = take_arg(args, &mut i, eq, flag)?;
+                // `--export --force` has no file name. `--export=--force` still names such a file.
+                if eq.is_none() && val.starts_with("--") {
+                    return Err(format!("missing value after {flag}"));
+                }
                 parsed.export_path = Some(PathBuf::from(val));
             }
             other => {
@@ -308,9 +312,7 @@ fn run_dashboard_inner(args: &[String]) -> Result<(), String> {
     }
 
     if let Some(export_path) = parsed.export_path {
-        if !parsed.force {
-            refuse_existing_export(&export_path)?;
-        }
+        refuse_existing_export(&export_path, parsed.force)?;
         let snapshot = build_sync_snapshot(window);
         let bytes = write_offline_export_file(&export_path, &snapshot, parsed.force)?;
         return write_report(
