@@ -193,9 +193,11 @@ Installed plugins also register the **`/token-dashboard`** slash command (`skill
 
 ```sh
 agy-fast dashboard [--port <N>] [--days <N> | --since <TIME>] [--until <TIME>] [--no-open]
-agy-fast dashboard --export report.html [--days 7]
+agy-fast dashboard --export report.html [--force] [--days 7]
 agy-fast dashboard --json [--days 7]
 ```
+
+`--export` does not replace an existing file: it exits with code 1 and leaves the file unchanged. Add `--force` to replace it.
 
 Token savings are reported in two strictly separated channels and are never merged into one unlabeled total:
 - **Measured direct savings**: byte compression for usable answers, including failing check results (`ceil(max(0, raw_bytes - emitted_bytes) / 4)`). Failed reads and rolled-back edits receive no credit. `spilled_bytes` includes diagnostics written to disk. Truncating out-of-bounds messages saves no tokens.
@@ -265,7 +267,7 @@ agy-fast doctor --tune
 
 Follows the official Antigravity v1 schema (`https://antigravity.google/schemas/v1/plugin.json`). Only valid schema fields are included (`$schema`, `name`, `displayName`, `version`, `description`, `logo`, `author`, `homepage`, `repository`, `license`, `keywords`, `suggestedPrompts`).
 
-The Antigravity app puts the chip of a plugin's only skill in front of every suggested prompt. Each `suggestedPrompts` entry is therefore a request for the `token-dashboard` skill, and it does not repeat `/token-dashboard`. No entry starts an export, because `--export` replaces an existing file.
+The Antigravity app puts the chip of a plugin's only skill in front of every suggested prompt. Each `suggestedPrompts` entry is therefore a request for the `token-dashboard` skill, and it does not repeat `/token-dashboard`. No entry starts an export, because the user chooses where a report goes.
 
 ### `mcp_config.json`
 

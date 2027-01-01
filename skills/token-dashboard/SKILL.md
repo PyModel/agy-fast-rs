@@ -17,7 +17,8 @@ description: >-
    `.agents/plugins/agy-fast/bin/`. If the bundled binary is unavailable,
    use `agy-fast` or `agy-fast-mcp` on `PATH`.
 2. For `--export <FILE>` or `--json`, run `<bin> dashboard <args>` synchronously
-   and report the file path or summary.
+   and report the file path or summary. An export does not replace an existing
+   file. Add `--force` only if the user asked to replace that file.
 3. For the live UI, check `http://127.0.0.1:4878/api/health` only if the user
    omitted `--port`, `--days`, `--since` and `--until`. Use a short timeout and no
    redirects. Reuse this listener only for HTTP 200 with a JSON object containing

@@ -79,14 +79,14 @@ fn eval_pillar1_manifest_autoinstall_and_agy_integration() -> EvalResult {
             !prompt.contains("/token-dashboard"),
             "suggested prompt repeats the skill chip that the app adds: {prompt}"
         );
-        // A written report can replace an existing file, so the user must choose its path. A dot
-        // inside a word marks a file name, whatever verb the prompt uses.
+        // The user chooses where a report goes. A dot inside a word marks a file name, whatever
+        // verb the prompt uses.
         assert!(
             !prompt.to_lowercase().contains("export")
                 && !prompt
                     .split_whitespace()
                     .any(|word| word.trim_end_matches('.').contains('.')),
-            "suggested prompt writes a file that can replace another: {prompt}"
+            "suggested prompt names a file or asks for an export: {prompt}"
         );
     }
 
