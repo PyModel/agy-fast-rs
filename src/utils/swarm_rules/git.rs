@@ -238,6 +238,14 @@ enum MainWorktree {
     Unknown,
 }
 
+/// Whether Git reads the value of a key in its configuration as true.
+fn is_git_true(value: &str) -> bool {
+    let value = value.split(['#', ';']).next().unwrap_or_default();
+    let value = value.trim().trim_matches('"').to_ascii_lowercase();
+    matches!(value.as_str(), "true" | "yes" | "on")
+        || value.parse::<i64>().is_ok_and(|number| number != 0)
+}
+
 /// Where the main worktree of a Git folder is. A folder named `.git` sits in it. Another one can
 /// name it in `core.worktree`, as the Git folder of a submodule does.
 fn main_worktree_of(git_common_dir: &Path) -> MainWorktree {
@@ -269,9 +277,11 @@ fn main_worktree_of(git_common_dir: &Path) -> MainWorktree {
         for line in config.lines().map(str::trim) {
             if line.starts_with('[') {
                 section = line.to_ascii_lowercase();
-            } else if let Some((key, value)) = line.split_once('=') {
+            } else {
+                // A key without a value is true.
+                let (key, value) = line.split_once('=').unwrap_or((line, "true"));
                 let value = value.trim().trim_matches('"');
-                let is_true = value.eq_ignore_ascii_case("true");
+                let is_true = is_git_true(value);
                 match (section.as_str(), key.trim().to_ascii_lowercase().as_str()) {
                     ("[core]", "worktree")
                         if !value.is_empty() && !has_unsafe_control_chars(value) =>
@@ -688,6 +698,25 @@ mod tests {
         config("[core]\n\tbare = true\n[extensions]\n\tworktreeConfig = true\n".to_owned())?;
         std::fs::write(&second, "[core]\n\tbare = false\n")?;
         assert_eq!(need(), ExclusionNeed::Unclear);
+        // Every spelling of a boolean that Git accepts.
+        for (line, expected) in [
+            ("bare", ExclusionNeed::No),
+            ("bare = yes", ExclusionNeed::No),
+            ("bare = On", ExclusionNeed::No),
+            ("bare = 1", ExclusionNeed::No),
+            ("bare = \"true\" # no worktree", ExclusionNeed::No),
+            ("bare =", ExclusionNeed::Unclear),
+            ("bare = no", ExclusionNeed::Unclear),
+            ("bare = off ; yes", ExclusionNeed::Unclear),
+            ("bare = 0", ExclusionNeed::Unclear),
+        ] {
+            config(format!("[core]\n\t{line}\n"))?;
+            assert_eq!(need(), expected, "{line}");
+        }
+        std::fs::write(&second, "[core]\n\tbare = true\n")?;
+        config("[core]\n\tbare = false\n[extensions]\n\tworktreeConfig = on\n".to_owned())?;
+        assert_eq!(need(), ExclusionNeed::No);
+        config("[core]\n\tbare = false\n".to_owned())?;
         // A file of another repository shows nothing about this one.
         let stranger = tmp.path().join("stranger");
         std::fs::create_dir(&stranger)?;
