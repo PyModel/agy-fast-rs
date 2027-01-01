@@ -731,6 +731,174 @@ fn a_cleanup_ends_when_only_files_of_the_user_are_left() -> TestResult {
     Ok(())
 }
 
+/// Without an answer of Git, the file of the other worktree can need the line or not. The record has
+/// to stay, or nothing removes a line that hides the next `GEMINI.md` of the user.
+#[test]
+fn a_cleanup_keeps_the_record_while_git_gives_no_answer() -> TestResult {
+    let f = Fixture::with_created_file()?;
+    let other = f.home.join("other");
+    f.add_worktree(&other)?;
+    f.git(&other, &["add", "-f", "GEMINI.md"])?;
+    let out = f
+        .agy(&f.home)
+        .env("PATH", "")
+        .args(["config", "--swarm-rules", "off", "--json"])
+        .output()?;
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let note = cleanup_note(&out)?;
+    assert!(names_path(&note, "repo/.git/info/exclude"), "{note}");
+    assert!(note.contains("could not tell"), "{note}");
+    assert!(!f.gemini().exists());
+    assert!(f.excludes()?.contains("/GEMINI.md"));
+    assert_eq!(f.entries()?.len(), 1);
+
+    let retry = f.disable()?;
+    assert!(retry.status.success(), "{retry:?}");
+    assert!(!f.excludes()?.contains("/GEMINI.md"));
+    assert!(!f.state().exists());
+    Ok(())
+}
+
+/// A separate Git folder does not say where the main worktree is, and the record is of a linked one
+/// that was deleted. The file in the main worktree belongs to another home.
+#[test]
+fn a_cleanup_keeps_a_line_that_an_unknown_main_worktree_can_need() -> TestResult {
+    let f = Fixture::new()?;
+    let (main, metadata) = (f.home.join("separate"), f.home.join("metadata"));
+    let linked = f.home.join("linked");
+    fs::create_dir(&main)?;
+    let folder = metadata.to_string_lossy();
+    f.git(&main, &["init", "-q", "--separate-git-dir", &folder])?;
+    f.git(&main, &["commit", "-q", "--allow-empty", "-m", "first"])?;
+    let root = linked.to_string_lossy();
+    f.git(&main, &["worktree", "add", "-q", "-b", "other", &root])?;
+    f.add_old_rules(&linked)?;
+    fs::remove_dir_all(&linked)?;
+    fs::write(main.join("GEMINI.md"), old_block())?;
+    let has_line = || -> std::io::Result<bool> {
+        Ok(fs::read_to_string(metadata.join("info/exclude"))?.contains("/GEMINI.md"))
+    };
+
+    let out = f.disable()?;
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let note = cleanup_note(&out)?;
+    assert!(names_path(&note, "metadata/info/exclude"), "{note}");
+    assert!(note.contains("by hand"), "{note}");
+    assert!(has_line()?);
+    // A session in the main worktree shows where it is. The line goes when its file is gone.
+    f.session(&main, "Fix the bug")?;
+    assert!(has_line()?);
+    assert_eq!(f.entries()?.len(), 1);
+    fs::remove_file(main.join("GEMINI.md"))?;
+    f.session(&main, "Fix the bug")?;
+    assert!(!has_line()?);
+    assert!(!f.state().exists());
+    Ok(())
+}
+
+/// The Git folder does not name the main worktree here either, but the record of its file does.
+#[test]
+fn a_cleanup_finds_the_main_worktree_through_its_record() -> TestResult {
+    for is_linked_git in [false, true] {
+        if is_linked_git && cfg!(windows) {
+            continue;
+        }
+        let f = Fixture::new()?;
+        let (main, metadata) = (f.home.join("separate"), f.home.join("metadata"));
+        let linked = f.home.join("linked");
+        fs::create_dir(&main)?;
+        let folder = metadata.to_string_lossy();
+        f.git(&main, &["init", "-q", "--separate-git-dir", &folder])?;
+        #[cfg(unix)]
+        if is_linked_git {
+            fs::remove_file(main.join(".git"))?;
+            std::os::unix::fs::symlink(&metadata, main.join(".git"))?;
+        }
+        f.git(&main, &["commit", "-q", "--allow-empty", "-m", "first"])?;
+        let root = linked.to_string_lossy();
+        f.git(&main, &["worktree", "add", "-q", "-b", "other", &root])?;
+        f.add_old_rules(&linked)?;
+        f.add_old_rules(&main)?;
+        if is_linked_git {
+            // Version 0.18 added no exclusion through a linked `.git`.
+            let mut entries = f.entries()?;
+            let last = entries.last_mut().and_then(Value::as_object_mut);
+            let last = last.ok_or("no record")?;
+            last.remove("excludePath");
+            last.remove("excludeEntry");
+            f.save_entries(&entries)?;
+        }
+
+        let out = f.disable()?;
+        assert!(out.status.success(), "{is_linked_git}: {out:?}");
+        let lines = fs::read_to_string(metadata.join("info/exclude"))?;
+        assert!(!lines.contains("/GEMINI.md"), "{is_linked_git}: {lines}");
+        assert!(!main.join("GEMINI.md").exists() && !linked.join("GEMINI.md").exists());
+        assert!(!f.state().exists());
+    }
+    Ok(())
+}
+
+/// Each session cleans its own file. The record of the main worktree is gone before the linked one
+/// needs it, so the next session in the main worktree has to finish the record of the linked one.
+#[test]
+fn sessions_in_each_worktree_finish_the_cleanup_together() -> TestResult {
+    for notes in ["", "my notes\n"] {
+        let f = Fixture::new()?;
+        let (main, metadata) = (f.home.join("separate"), f.home.join("metadata"));
+        let linked = f.home.join("linked");
+        fs::create_dir(&main)?;
+        let folder = metadata.to_string_lossy();
+        f.git(&main, &["init", "-q", "--separate-git-dir", &folder])?;
+        f.git(&main, &["commit", "-q", "--allow-empty", "-m", "first"])?;
+        let root = linked.to_string_lossy();
+        f.git(&main, &["worktree", "add", "-q", "-b", "other", &root])?;
+        if !notes.is_empty() {
+            fs::write(linked.join("GEMINI.md"), notes)?;
+        }
+        f.add_old_rules(&main)?;
+        f.add_old_rules(&linked)?;
+
+        // The line stays while the linked worktree has the block.
+        f.session(&main, "Fix the bug")?;
+        assert!(!main.join("GEMINI.md").exists());
+        assert!(fs::read_to_string(linked.join("GEMINI.md"))?.contains(SWARM_RULES_START_MARKER));
+        assert_eq!(f.entries()?.len(), 1, "{notes:?}");
+        f.session(&linked, "Fix the bug")?;
+        let left = fs::read_to_string(linked.join("GEMINI.md")).unwrap_or_default();
+        assert_eq!(left, notes);
+        f.session(&main, "Fix the bug")?;
+        let lines = fs::read_to_string(metadata.join("info/exclude"))?;
+        assert!(!lines.contains("/GEMINI.md"), "{notes:?}: {lines}");
+        assert!(!f.state().exists(), "{notes:?}");
+    }
+    Ok(())
+}
+
+/// `git sparse-checkout` moves `core.bare` to another file of the Git folder.
+#[test]
+fn a_cleanup_ends_in_a_worktree_of_a_bare_repository() -> TestResult {
+    for is_sparse in [false, true] {
+        let f = Fixture::new()?;
+        f.git(&f.repo, &["commit", "-q", "--allow-empty", "-m", "first"])?;
+        let (bare, linked) = (f.home.join("bare"), f.home.join("linked"));
+        let (from, to) = (f.repo.to_string_lossy(), bare.to_string_lossy());
+        f.git(&f.home, &["clone", "-q", "--bare", &from, &to])?;
+        let root = linked.to_string_lossy();
+        f.git(&bare, &["worktree", "add", "-q", "-b", "other", &root])?;
+        if is_sparse {
+            f.git(&linked, &["sparse-checkout", "set", "src"])?;
+            assert!(!fs::read_to_string(bare.join("config"))?.contains("bare = true"));
+        }
+        f.add_old_rules(&linked)?;
+        let out = f.disable()?;
+        assert!(out.status.success(), "{is_sparse}: {out:?}");
+        assert!(!fs::read_to_string(bare.join("info/exclude"))?.contains("/GEMINI.md"));
+        assert!(!f.state().exists());
+    }
+    Ok(())
+}
+
 /// The line is for a worktree of another home, and its volume is away.
 #[test]
 fn a_cleanup_keeps_a_line_for_a_volume_that_is_away() -> TestResult {
@@ -751,6 +919,25 @@ fn a_cleanup_keeps_a_line_for_a_volume_that_is_away() -> TestResult {
         assert!(out.status.success(), "{out:?}");
         assert!(f.excludes()?.contains("/GEMINI.md"), "{is_recorded}");
         assert!(!f.gemini().exists());
+    }
+    Ok(())
+}
+
+/// The volume is the worktree itself. Without it, an empty folder is left where it was mounted.
+#[test]
+fn a_session_keeps_the_record_of_a_volume_that_is_away() -> TestResult {
+    let f = Fixture::with_created_file()?;
+    let volume = f.home.join("volume");
+    f.add_worktree(&volume)?;
+    fs::remove_file(volume.join("GEMINI.md"))?;
+    f.add_old_rules(&volume)?;
+    fs::rename(&volume, f.home.join("away"))?;
+    fs::create_dir(&volume)?;
+    for _ in 0..2 {
+        f.session(&f.repo, "Fix the bug")?;
+        assert!(!f.gemini().exists());
+        assert!(f.excludes()?.contains("/GEMINI.md"));
+        assert_eq!(f.entries()?.len(), 1);
     }
     Ok(())
 }

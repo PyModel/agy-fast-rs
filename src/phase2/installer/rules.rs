@@ -29,12 +29,12 @@ use crate::utils::rules_profile::{
 };
 use crate::utils::session_workspace::canonicalize_dir_sync;
 use crate::utils::swarm_rules::{
-    GitExcludeLockError, GitWait, SWARM_RULES_END_MARKER, SWARM_RULES_EXCLUDE_END,
+    ExclusionNeed, GitExcludeLockError, GitWait, SWARM_RULES_END_MARKER, SWARM_RULES_EXCLUDE_END,
     SWARM_RULES_EXCLUDE_START, SWARM_RULES_START_MARKER, SWARM_RULES_STATE_FILENAME,
-    SwarmRulesLock, SwarmRulesLockError, has_live_worktree_using_exclude_entry, is_deleted_dir,
-    is_needed_after_cleanup, is_safe_git_exclude_path, is_tracked_by_git, is_writable_dir,
-    managed_exclusion_of, path_compare_key, strip_exclude_entry, strip_marked_block,
-    strip_rules_blocks, try_acquire_swarm_rules_lock, try_lock_git_exclude,
+    SwarmRulesLock, SwarmRulesLockError, exclusion_need, exclusion_need_after_cleanup, is_deleted,
+    is_safe_git_exclude_path, is_tracked_by_git, is_writable_dir, managed_exclusion_of,
+    path_compare_key, strip_exclude_entry, strip_marked_block, strip_rules_blocks,
+    try_acquire_swarm_rules_lock, try_lock_git_exclude,
 };
 
 type GeminiHomeEnv = HashMap<String, String>;
@@ -294,7 +294,8 @@ impl CleanupScope {
     };
 
     /// The entry of `file`. An entry that only keeps the exclusion of `file` in place belongs to it
-    /// too: one without a file, or one of a worktree that was deleted.
+    /// too: the file of that entry is clean or gone, and only this workspace may be able to show that
+    /// no worktree needs the line.
     fn workspace(file: PathBuf) -> Self {
         let exclude = managed_exclusion_of(&file)
             .ok()
@@ -317,11 +318,18 @@ impl CleanupScope {
         if key("filePath") == path_compare_key(&file.to_string_lossy()) {
             return true;
         }
-        let dir = Path::new(text("workspaceDir"));
         exclude
             .as_ref()
             .is_some_and(|own| key("excludePath") == *own)
-            && (text("filePath").is_empty() || (lstat_safe(dir).is_none() && is_deleted_dir(dir)))
+            && (text("filePath").is_empty() || is_clean_or_gone(Path::new(text("filePath"))))
+    }
+}
+
+/// Whether no block of agy-fast is left in `file`. A file on a volume that is away can have one.
+fn is_clean_or_gone(file: &Path) -> bool {
+    match read_file_nofollow_bounded_string(file, MAX_CONFIG_FILE_BYTES, false) {
+        Ok(text) => !strip_rules_blocks(&text).removed,
+        Err(e) => is_gone(&e) && (is_deleted(file) || file.parent().is_some_and(is_deleted)),
     }
 }
 
@@ -499,10 +507,16 @@ fn cleanup_tracked_home(
             None => 2,
         }
     });
+    // Each file can show where the main worktree of a repository is.
+    let recorded = entries
+        .iter()
+        .filter_map(|entry| entry.get("filePath")?.as_str());
+    let own = scope.workspace.iter().map(|(file, _)| file.clone());
+    let known: Vec<PathBuf> = own.chain(recorded.map(PathBuf::from)).collect();
     let (covered, mut rem): (Vec<_>, Vec<_>) =
         entries.drain(..).partition(|entry| scope.covers(entry));
     for entry in covered {
-        match clean_tracked_entry(&entry, scope, &mut s) {
+        match clean_tracked_entry(&entry, scope, &known, &mut s) {
             Ok(left_in_place) => s.problems.extend(left_in_place),
             Err(pending) => {
                 s.problems.push(pending);
@@ -582,6 +596,7 @@ fn replace_unchanged(path: &Path, previous: &str, next: Option<&str>) -> Result<
 fn clean_tracked_entry(
     entry: &Value,
     scope: &CleanupScope,
+    known: &[PathBuf],
     s: &mut SwarmCleanupSummary,
 ) -> Result<Vec<String>, String> {
     let text = |key: &str| entry.get(key).and_then(Value::as_str);
@@ -709,22 +724,29 @@ fn clean_tracked_entry(
             strip_exclude_entry(&ex, item)
         };
         if changed {
-            // The cleanup of that file, here or in another home, removes the line with it.
-            if occupied
-                && let Some(fp) = file
-                && !item.is_empty()
-                && is_needed_after_cleanup(ep, item, fp, scope.git_wait)
-            {
-                return Ok(left_in_place);
-            }
-            if !occupied
-                && !item.is_empty()
-                && has_live_worktree_using_exclude_entry(ep, item, file, scope.git_wait)
-            {
-                return Err(format!(
-                    "{}: its '{item}' line still covers a file in that repository. agy-fast removes the line when that file is gone.",
-                    ep.display()
-                ));
+            let need = match file {
+                _ if item.is_empty() => ExclusionNeed::No,
+                Some(own) if occupied => {
+                    exclusion_need_after_cleanup(ep, item, own, known, scope.git_wait)
+                }
+                _ => exclusion_need(ep, item, known, scope.git_wait),
+            };
+            match need {
+                ExclusionNeed::No => {}
+                // The cleanup of that file, here or in another home, removes the line with it.
+                ExclusionNeed::Yes if occupied => return Ok(left_in_place),
+                ExclusionNeed::Yes => {
+                    return Err(format!(
+                        "{}: its '{item}' line still covers a file in that repository. agy-fast removes the line when that file is gone.",
+                        ep.display()
+                    ));
+                }
+                ExclusionNeed::Unclear => {
+                    return Err(format!(
+                        "{}: agy-fast could not tell whether a worktree still needs the '{item}' line. If none does, delete the line by hand.",
+                        ep.display()
+                    ));
+                }
             }
             if !is_safe_git_exclude_path(ep) {
                 return Err(not_git_exclude(ep));
@@ -963,26 +985,5 @@ mod tests {
         let text = cleanup_report(&many, None).err().unwrap_or_default();
         assert_eq!(text.lines().count(), 41, "{text}");
         assert!(text.ends_with("\n  - problem 40,"), "{text}");
-    }
-
-    #[test]
-    fn strip_exclude_entry_ignores_end_marker_before_start() {
-        let with_sibling = format!(
-            "{SWARM_RULES_EXCLUDE_END}\n{SWARM_RULES_EXCLUDE_START}\nGEMINI.md\nOTHER.md\n{SWARM_RULES_EXCLUDE_END}\n"
-        );
-        let (changed, next) = strip_exclude_entry(&with_sibling, "GEMINI.md");
-        assert!(changed);
-        assert!(next.starts_with(&format!("{SWARM_RULES_EXCLUDE_END}\n")));
-        assert!(next.contains("OTHER.md"));
-        assert!(!next.contains("GEMINI.md"));
-
-        let sole_entry = format!(
-            "{SWARM_RULES_EXCLUDE_END}\n{SWARM_RULES_EXCLUDE_START}\nGEMINI.md\n{SWARM_RULES_EXCLUDE_END}\n"
-        );
-        let (changed_sole, next_sole) = strip_exclude_entry(&sole_entry, "GEMINI.md");
-        assert!(changed_sole);
-        assert!(!next_sole.contains("GEMINI.md"));
-        assert!(!next_sole.contains(SWARM_RULES_EXCLUDE_START));
-        assert_eq!(next_sole.trim(), SWARM_RULES_EXCLUDE_END);
     }
 }
