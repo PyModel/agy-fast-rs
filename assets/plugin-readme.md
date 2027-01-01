@@ -1,4 +1,4 @@
-# AGY FAST
+# agy-fast-rs
 
 Single-binary, pure-Rust MCP server and CLI accelerator (`agy-fast-mcp`) for Google Antigravity, maintained by Elkaix — PyModel LLC.
 
