@@ -105,13 +105,17 @@ EOF
 
 ## Swarm 工作智能体
 
-Antigravity 不向 Swarm 工作智能体提供 MCP 工具、插件规则或启动快照，但它们会读取工作区的 `GEMINI.md`。启用 `agy-fast config --swarm-rules on` 后，每次会话启动都会在其中维护一个简短的带标记区块，向工作智能体提供 `agy-fast-mcp --cli` 命令。在 Git 仓库中，新建的 `GEMINI.md` 会加入 `.git/info/exclude`。计划模式会话和没有写入权限的文件夹不会获得该区块。`agy-fast config --swarm-rules off` 和 `agy-fast uninstall` 会删除这些区块。
+Antigravity 不向 Swarm 工作智能体提供 MCP 工具、插件规则、插件钩子或启动快照，但它们会收到主智能体编写的任务说明。主智能体添加工作智能体时，`PreToolUse` 钩子会在该任务说明末尾加上一段简短的 `agy-fast-mcp --cli` 命令说明。Antigravity 会向主智能体显示这项更改。以下三类调用保持不变：`narrator` 或 `monitor`、已包含这些命令的任务说明，以及计划模式会话中的所有调用。`agy-fast config --swarm-rules off` 可关闭此说明。从 0.18 或更早版本更新后，第一个会话会把该钩子加入已安装的 `hooks.json`，之后的会话会使用它。
+
+### 早期版本写入的区块
+
+启用 `--swarm-rules on` 时，0.18 及更早版本会把这些命令保存在工作区 `GEMINI.md` 的带标记区块中，并把新建的 `GEMINI.md` 加入 `.git/info/exclude`。agy-fast 不再写入这些位置。在此类工作区中启动的下一个会话会删除该区块和排除项；如果文件由 agy-fast 创建，也会删除该文件。计划模式会话不会执行此操作；没有写入权限的文件夹保持不变；如果 `GEMINI.md` 已由 Git 跟踪，或 Git 没有给出明确答复，该文件也保持不变。`agy-fast config --swarm-rules off` 和 `agy-fast uninstall` 会清理所有有记录的工作区，包括由 Git 跟踪的文件。
 
 当多个配置文件使用同一仓库时，它们会通过共享 Git 目录中的 `agy-fast-swarm-rules.lock` 协调对 Git 排除项的更改。该文件以及缓存目录中的 `swarm-rules-state.lock` 在清理后会保留。
 
 如果清理未能完成，命令会以退出码 1 结束。这适用于 `agy-fast config`、`agy-fast uninstall`，以及带 `--swarm-rules off` 的 `agy-fast install` 和 `agy-fast update`。设置已保存。消息会列出每个仍有内容未清理的路径及其原因。使用 `agy-fast config --json` 时，请在 `swarmRulesCleanupNote` 中查看。其他命令没有 JSON 输出。如果再次运行可以完成清理，消息末尾会说明需要重复的操作。卸载会在清理工作区之前移除 `agy-fast` 命令。要重复卸载，请使用发布版中的 `agy-fast-mcp` 可执行文件并传入相同的参数。已变成符号链接或目录的 `GEMINI.md` 只报告一次。agy-fast 不会通过链接写入，因此它会停止跟踪该文件，并把区块及其 Git 排除项留给你手动删除。随 Git 目录一起移动的排除项（例如执行 `git submodule absorbgitdirs` 之后）同样只报告一次。
 
-agy-fast 每个配置文件最多跟踪 200 个工作区。会话启动时，文件夹缺失的工作区会保留其记录，因为它所在的卷可能暂时不可用。文件夹已被删除时记录会被移除，agy-fast 的判断依据是其父文件夹中仍有其他内容。清理必须能访问工作区才能清理它：如果清理运行时文件夹缺失，记录会被移除，区块仍留在工作区中。列表已满时，最早的不可访问工作区记录会为新工作区让出位置。如果没有可移除的记录，新工作区不会获得区块。
+这两个命令必须能访问工作区才能清理它。如果文件夹缺失（例如所在的卷暂时不可用），记录会被移除，区块仍留在工作区中。
 
 ## 路由提醒
 
@@ -205,7 +209,7 @@ agy-fast dashboard --json [--days 7]
 | `AGY_FAST_INDEX_DISK_CACHE` | 在 Unix 上设为 `1`，可在进程之间持久保存搜索和 CSR 调用图数据（`index-cache/`、`graphs/`）。默认关闭。要求搜索根目录之外已有一个私有缓存目录。 |
 | `AGY_FAST_STABLE_PREFIX_ONLY` | 设为 `1` 可在 `session-start` 中省略 Git。子智能体会自动跳过 Git。 |
 | `AGY_FAST_SPILL` | 设为 `0` / `off` 可禁用截断输出的溢出文件 |
-| `AGY_FAST_SWARM_RULES` | 设为 `on` / `off`，控制是否在工作区 `GEMINI.md` 中注入 Swarm CLI 规则 |
+| `AGY_FAST_SWARM_RULES` | 设为 `on` / `off`，控制是否在 Swarm 工作智能体的任务说明中加入 CLI 命令（默认：`on`） |
 | `AGY_FAST_ROUTING_REMINDERS` | 设为 `on` / `off`，控制是否在长会话中提醒模型把 shell 搜索合并为批量调用（默认 `on`） |
 | `AGY_FAST_AUTO_UPDATE` | 控制更新检查（`auto`、`notify`、`off`；默认 `auto`） |
 | `AGY_FAST_TELEMETRY`、`AGY_FAST_TOOL_LOADING`、`AGY_FAST_PROFILE`、`AGY_FAST_RULES_PROFILE`、`AGY_FAST_EDITS_FORMAT`、`AGY_FAST_UPDATE_CHANNEL`、`AGY_FAST_UPDATE_INTERVAL_HOURS`、`AGY_FAST_REPO` | 覆盖 `config --telemetry`、`--tool-loading`、`--profile`、`--rules-profile`、`--edits-format`、`--channel`、`--interval` 和 `--repo` 保存的设置 |

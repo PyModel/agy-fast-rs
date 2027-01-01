@@ -1,9 +1,11 @@
 //! `AGENTS.md` / `AGENTS.local.md` preservation, `--rules-profile default|compact`,
-//! `swarm-brief` subcommand, and `swarm-rules-state.json` inspection/cleanup.
+//! `swarm-brief` subcommand, and the cleanup of the Swarm blocks that versions up to 0.18 wrote into
+//! `GEMINI.md` files (`swarm-rules-state.json`).
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -25,12 +27,14 @@ use crate::utils::fs_utils::{ResolvedCacheDir, main_home_cache_dir, resolve_agy_
 use crate::utils::rules_profile::{
     RulesProfile, detect_installed_rules_profile, parse_rules_profile, render_compact_plugin_rules,
 };
+use crate::utils::session_workspace::canonicalize_dir_sync;
 use crate::utils::swarm_rules::{
     GitExcludeLockError, SWARM_RULES_END_MARKER, SWARM_RULES_EXCLUDE_END,
     SWARM_RULES_EXCLUDE_START, SWARM_RULES_START_MARKER, SWARM_RULES_STATE_FILENAME,
-    SwarmRulesLock, SwarmRulesLockError, has_live_worktree_using_exclude_entry,
-    is_needed_after_cleanup, is_safe_git_exclude_path, managed_exclusion_of, strip_exclude_entry,
-    strip_marked_block, strip_rules_blocks, try_acquire_swarm_rules_lock, try_lock_git_exclude,
+    SwarmRulesLock, SwarmRulesLockError, has_live_worktree_using_exclude_entry, is_deleted_dir,
+    is_needed_after_cleanup, is_safe_git_exclude_path, is_tracked_by_git, is_writable_dir,
+    managed_exclusion_of, path_compare_key, strip_exclude_entry, strip_marked_block,
+    strip_rules_blocks, try_acquire_swarm_rules_lock, try_lock_git_exclude,
 };
 
 type GeminiHomeEnv = HashMap<String, String>;
@@ -234,7 +238,7 @@ pub fn inspect_swarm_rules_status() -> Value {
     let probe = config::probe_safe_cache_bool_flag(
         "AGY_FAST_SWARM_RULES",
         "swarmRules",
-        false,
+        true,
         config::parse_swarm_rules_flag_value,
         config::parse_swarm_rules_value,
     );
@@ -256,8 +260,11 @@ pub fn inspect_swarm_rules_status() -> Value {
             .filter(|e| {
                 e.get("filePath")
                     .and_then(Value::as_str)
-                    .and_then(|fp| lstat_safe(Path::new(fp)))
-                    .is_some_and(|st| !st.file_type().is_symlink() && st.is_file())
+                    .and_then(|fp| {
+                        let fp = Path::new(fp);
+                        read_file_nofollow_bounded_string(fp, MAX_CONFIG_FILE_BYTES, false).ok()
+                    })
+                    .is_some_and(|text| strip_rules_blocks(&text).removed)
             })
             .count();
     }
@@ -273,7 +280,80 @@ pub fn inspect_swarm_rules_status() -> Value {
     out
 }
 
-/// Remove the Swarm CLI blocks that session starts wrote into workspaces.
+/// The tracked entries that a cleanup handles, and how long it waits for each answer of Git.
+struct CleanupScope {
+    /// The file of one workspace, and the Git exclusion that covers it. `None` is every entry.
+    workspace: Option<(PathBuf, Option<String>)>,
+    git_wait: Duration,
+}
+
+impl CleanupScope {
+    const ALL: Self = Self {
+        workspace: None,
+        git_wait: Duration::from_secs(10),
+    };
+
+    /// The entry of `file`. An entry that only keeps the exclusion of `file` in place belongs to it
+    /// too: one without a file, or one of a worktree that was deleted.
+    fn workspace(file: PathBuf) -> Self {
+        let exclude = managed_exclusion_of(&file)
+            .map(|line| path_compare_key(&line.exclude_path.to_string_lossy()));
+        Self {
+            workspace: Some((file, exclude)),
+            // The host stops a session start after 5 s, and the session then has no snapshot.
+            git_wait: Duration::from_secs(1),
+        }
+    }
+
+    fn covers(&self, entry: &Value) -> bool {
+        let Some((file, exclude)) = &self.workspace else {
+            return true;
+        };
+        let text = |key: &str| entry.get(key).and_then(Value::as_str).unwrap_or_default();
+        let key = |key: &str| path_compare_key(text(key));
+        if key("filePath") == path_compare_key(&file.to_string_lossy()) {
+            return true;
+        }
+        let dir = Path::new(text("workspaceDir"));
+        exclude
+            .as_ref()
+            .is_some_and(|own| key("excludePath") == *own)
+            && (text("filePath").is_empty() || (lstat_safe(dir).is_none() && is_deleted_dir(dir)))
+    }
+}
+
+/// Removes the Swarm CLI block that an earlier version wrote into the `GEMINI.md` of `workspace`.
+///
+/// Each session start runs this. It cleans only its own workspace, so the work stays small and no
+/// session changes another project. It does not touch a folder without write access, or a file when
+/// Git tracks it or does not say. `agy-fast config --swarm-rules off` and an uninstall clean every
+/// workspace.
+pub(crate) fn remove_old_swarm_rules(workspace: &Path) {
+    let Some(home) = resolve_agy_fast_cache_dir(None::<&GeminiHomeEnv>, None, true) else {
+        return;
+    };
+    let Some(state) = config::read_json_safe(&home.cache_dir.join(SWARM_RULES_STATE_FILENAME))
+    else {
+        return;
+    };
+    let file = canonicalize_dir_sync(workspace).join("GEMINI.md");
+    let scope = CleanupScope::workspace(file.clone());
+    let has_entry = state
+        .get("entries")
+        .and_then(Value::as_array)
+        .is_some_and(|entries| entries.iter().any(|entry| scope.covers(entry)));
+    if has_entry
+        && is_writable_dir(workspace)
+        // Only a run that the user started can say that agy-fast leaves a link or a folder alone.
+        && lstat_safe(&file).is_none_or(|st| st.is_file())
+        && is_tracked_by_git(&file, scope.git_wait) == Some(false)
+    {
+        // When this fails, the next session in this workspace tries again.
+        let _ = cleanup_tracked_home(&home, &scope);
+    }
+}
+
+/// Remove the Swarm CLI blocks that earlier versions wrote into workspaces.
 ///
 /// Each Gemini home tracks the blocks it wrote. `every_home` also covers the homes that
 /// follow the settings of this one: `~/.gemini` and the isolated ACP profiles.
@@ -306,7 +386,7 @@ pub(super) fn cleanup_status(
         if !seen.insert(home.cache_dir.clone()) {
             continue;
         }
-        match cleanup_tracked_home(&home) {
+        match cleanup_tracked_home(&home, &CleanupScope::ALL) {
             Ok(cleaned) => {
                 total.cleaned_files += cleaned.cleaned_files;
                 total.deleted_files += cleaned.deleted_files;
@@ -338,7 +418,11 @@ fn cleanup_report(problems: &[String], retry: Option<&str>) -> Result<(), String
     Err(lines.join("\n"))
 }
 
-fn cleanup_tracked_home(home: &ResolvedCacheDir) -> std::io::Result<SwarmCleanupSummary> {
+/// Cleans the tracked entries of one home that are in `scope`.
+fn cleanup_tracked_home(
+    home: &ResolvedCacheDir,
+    scope: &CleanupScope,
+) -> std::io::Result<SwarmCleanupSummary> {
     use std::io::{Error, ErrorKind};
 
     let mut s = SwarmCleanupSummary::default();
@@ -413,9 +497,10 @@ fn cleanup_tracked_home(home: &ResolvedCacheDir) -> std::io::Result<SwarmCleanup
             None => 2,
         }
     });
-    let mut rem = Vec::new();
-    for entry in entries.drain(..) {
-        match clean_tracked_entry(&entry, &mut s) {
+    let (covered, mut rem): (Vec<_>, Vec<_>) =
+        entries.drain(..).partition(|entry| scope.covers(entry));
+    for entry in covered {
+        match clean_tracked_entry(&entry, scope.git_wait, &mut s) {
             Ok(left_in_place) => s.problems.extend(left_in_place),
             Err(pending) => {
                 s.problems.push(pending);
@@ -465,11 +550,38 @@ fn is_gone(error: &std::io::Error) -> bool {
     matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
+/// Writes `next` to `path`, or deletes the file without one. Keeps the permissions.
+///
+/// Fails when the file no longer has the text `previous`: an editor does not take the locks of
+/// agy-fast, and its text must not be lost.
+fn replace_unchanged(path: &Path, previous: &str, next: Option<&str>) -> Result<(), String> {
+    let now = read_file_nofollow_bounded_string(path, MAX_CONFIG_FILE_BYTES, false)
+        .map_err(|e| e.to_string())?;
+    if now != previous {
+        return Err("it changed during the cleanup".to_owned());
+    }
+    let Some(next) = next else {
+        return fs::remove_file(path).map_err(|e| e.to_string());
+    };
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        lstat_safe(path).map(|meta| meta.permissions().mode() & 0o7777)
+    };
+    #[cfg(not(unix))]
+    let mode = None;
+    write_file_atomically(path, next, mode)
+}
+
 /// Cleans the workspace file and the Git exclusion of one tracked entry.
 ///
 /// `Ok(_)` releases the entry. Its lines name what agy-fast left in place for good, because
 /// no later run could clean it. `Err(_)` says why the entry stays for a later run.
-fn clean_tracked_entry(entry: &Value, s: &mut SwarmCleanupSummary) -> Result<Vec<String>, String> {
+fn clean_tracked_entry(
+    entry: &Value,
+    git_wait: Duration,
+    s: &mut SwarmCleanupSummary,
+) -> Result<Vec<String>, String> {
     let text = |key: &str| entry.get(key).and_then(Value::as_str);
     let failed = |path: &Path, what: &str, cause: &dyn std::fmt::Display| {
         format!("{}: {what} ({cause}).", path.display())
@@ -538,10 +650,11 @@ fn clean_tracked_entry(entry: &Value, s: &mut SwarmCleanupSummary) -> Result<Vec
                 if res.removed {
                     let created = entry.get("createdFile").and_then(Value::as_bool);
                     if created == Some(true) && res.is_empty {
-                        fs::remove_file(fp).map_err(|e| failed(fp, "could not be deleted", &e))?;
+                        replace_unchanged(fp, &raw, None)
+                            .map_err(|e| failed(fp, "could not be deleted", &e))?;
                         s.deleted_files += 1;
                     } else {
-                        write_file_atomically(fp, &res.content, None)
+                        replace_unchanged(fp, &raw, Some(&res.content))
                             .map_err(|e| failed(fp, "could not be changed", &e))?;
                         s.cleaned_files += 1;
                     }
@@ -588,11 +701,14 @@ fn clean_tracked_entry(entry: &Value, s: &mut SwarmCleanupSummary) -> Result<Vec
             if occupied
                 && let Some(fp) = file
                 && !item.is_empty()
-                && is_needed_after_cleanup(ep, item, fp)
+                && is_needed_after_cleanup(ep, item, fp, git_wait)
             {
                 return Ok(left_in_place);
             }
-            if !occupied && !item.is_empty() && has_live_worktree_using_exclude_entry(ep, item) {
+            if !occupied
+                && !item.is_empty()
+                && has_live_worktree_using_exclude_entry(ep, item, git_wait)
+            {
                 return Err(format!(
                     "{}: its '{item}' line still covers a file in that repository. agy-fast removes the line when that file is gone.",
                     ep.display()
@@ -601,7 +717,7 @@ fn clean_tracked_entry(entry: &Value, s: &mut SwarmCleanupSummary) -> Result<Vec
             if !is_safe_git_exclude_path(ep) {
                 return Err(not_git_exclude(ep));
             }
-            write_file_atomically(ep, &next, None)
+            replace_unchanged(ep, &ex, Some(&next))
                 .map_err(|e| failed(ep, "could not be changed", &e))?;
             s.cleaned_excludes += 1;
         }
@@ -612,6 +728,30 @@ fn clean_tracked_entry(entry: &Value, s: &mut SwarmCleanupSummary) -> Result<Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cleanup_keeps_a_changed_file_and_the_permissions() -> Result<(), String> {
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let path = tmp.path().join("GEMINI.md");
+        let text = || fs::read_to_string(&path).map_err(|e| e.to_string());
+        fs::write(&path, "new note").map_err(|e| e.to_string())?;
+        for next in [None, Some("generated")] {
+            assert!(replace_unchanged(&path, "old note", next).is_err());
+            assert_eq!(text()?, "new note");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = || fs::metadata(&path).map(|meta| meta.permissions().mode() & 0o777);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())?;
+            replace_unchanged(&path, "new note", Some("new note"))?;
+            assert_eq!(mode().map_err(|e| e.to_string())?, 0o600);
+        }
+        replace_unchanged(&path, "new note", None)?;
+        assert!(!path.exists());
+        Ok(())
+    }
 
     #[test]
     fn swarm_rules_opt_out_keeps_detached_exclusion_for_live_sibling() -> std::io::Result<()> {
@@ -627,7 +767,7 @@ mod tests {
         let exclude = root.join(".git/info/exclude");
         fs::create_dir_all(root.join(".git/info"))?;
         fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n")?;
-        let block = crate::utils::swarm_rules::render_workspace_swarm_rules_block("cli");
+        let block = format!("{SWARM_RULES_START_MARKER}\ncli\n{SWARM_RULES_END_MARKER}\n");
         fs::write(&sibling, &block)?;
         fs::write(
             &exclude,
@@ -644,11 +784,17 @@ mod tests {
             })
             .to_string(),
         )?;
-        assert_eq!(cleanup_tracked_home(&home)?.remaining_entries, 1);
+        assert_eq!(
+            cleanup_tracked_home(&home, &CleanupScope::ALL)?.remaining_entries,
+            1
+        );
         assert!(fs::read_to_string(&exclude)?.contains("/GEMINI.md"));
         assert_eq!(fs::read_to_string(&sibling)?, block);
         fs::remove_file(sibling)?;
-        assert_eq!(cleanup_tracked_home(&home)?.cleaned_excludes, 1);
+        assert_eq!(
+            cleanup_tracked_home(&home, &CleanupScope::ALL)?.cleaned_excludes,
+            1
+        );
         assert_eq!(fs::read_to_string(exclude)?.trim(), "*.log");
         assert!(!state.exists());
         Ok(())
@@ -705,7 +851,10 @@ mod tests {
             }]
         });
         fs::write(&sp, state.to_string())?;
-        assert_eq!(cleanup_tracked_home(&home)?.remaining_entries, 1);
+        assert_eq!(
+            cleanup_tracked_home(&home, &CleanupScope::ALL)?.remaining_entries,
+            1
+        );
         assert!(sp.is_file());
         fs::write(
             &exclude,
@@ -717,12 +866,18 @@ mod tests {
             let outside = cache.join("outside");
             fs::rename(&info, &outside)?;
             std::os::unix::fs::symlink(&outside, &info)?;
-            assert_eq!(cleanup_tracked_home(&home)?.remaining_entries, 1);
+            assert_eq!(
+                cleanup_tracked_home(&home, &CleanupScope::ALL)?.remaining_entries,
+                1
+            );
             assert!(fs::read_to_string(&exclude)?.contains("/GEMINI.md"));
             fs::remove_file(&info)?;
             fs::rename(outside, info)?;
         }
-        assert_eq!(cleanup_tracked_home(&home)?.cleaned_excludes, 1);
+        assert_eq!(
+            cleanup_tracked_home(&home, &CleanupScope::ALL)?.cleaned_excludes,
+            1
+        );
         assert_eq!(fs::read_to_string(exclude)?.trim(), "");
         assert!(!sp.exists());
         Ok(())

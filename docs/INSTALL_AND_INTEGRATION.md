@@ -109,7 +109,7 @@ Antigravity automatically shares `~/.gemini/config/plugins/agy-fast` across Anti
 1. Start a new `agy` session.
 2. Run `/plugin` (or `agy plugin list`) to confirm `agy-fast` is listed and `enabled`.
 3. Run `/mcp` to confirm the `agy-fast_fast` server is connected (`✓`) with its expected tools.
-4. Run `/hooks` to confirm `agy-fast-snapshot` (`SessionStart`) and `agy-fast-routing` (`PostToolUse`, `PreInvocation`) are active.
+4. Run `/hooks` to confirm `agy-fast-snapshot` (`SessionStart`) and `agy-fast-routing` (`PostToolUse`, `PreInvocation`, `PreToolUse`) are active.
 5. Run `/token-dashboard` to launch or open the local live token and telemetry dashboard (`skills/token-dashboard/SKILL.md` is staged automatically on install and update).
 
 ### Antigravity Desktop App & Antigravity IDE

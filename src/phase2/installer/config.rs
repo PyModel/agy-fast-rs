@@ -374,7 +374,7 @@ pub fn resolve_effective_config(cfg: &Map<String, Value>) -> EffectiveConfigReso
             "AGY_FAST_SWARM_RULES",
             parse_swarm_rules_flag_value,
             parse_swarm_rules_value,
-            false,
+            true,
         ),
         (
             "routingReminders",

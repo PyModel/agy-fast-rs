@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::time::Instant;
 
+use crate::phase2::installer::bundle::add_missing_hook_events;
+use crate::phase2::installer::rules::remove_old_swarm_rules;
 use crate::phase2::updater::{
     AutoUpdateMode, claim_background_check, consume_snapshot_update_notice, current_env,
     read_installed_version, resolve_updater_settings, spawn_background_update_check,
@@ -25,7 +27,6 @@ use crate::utils::snapshot::{
     SessionSnapshot, SnapshotOptions, build_session_snapshot,
     detect_oversized_workspace_rule_files, format_rule_limit_notice,
 };
-use crate::utils::swarm_rules::{SwarmRulesSyncOptions, sync_workspace_swarm_rules};
 use crate::utils::utf16::js_trim;
 
 /// Cap for hook JSON payloads read from stdin (4 MiB accommodates large Turn-0 prompts).
@@ -480,6 +481,7 @@ async fn run_session_start_with_read(
                 None,
                 crate::utils::spill::SPILL_TTL_MS,
             );
+            add_missing_hook_events(&updater_plugin_dir);
             let env = current_env();
             let settings = resolve_updater_settings(&env);
             let lazy = settings.tool_loading == crate::phase2::updater::ToolLoadingMode::Lazy;
@@ -517,26 +519,19 @@ async fn run_session_start_with_read(
         )
     });
 
-    let swarm_ws = workspace_dir.clone();
-    let swarm_plugin = plugin_dir.clone();
+    let rules_ws = workspace_dir.clone();
     // A plan-mode session must not change the workspace.
-    let sync_swarm_rules = !is_subagent && !plan;
-    let swarm_fut = async move {
-        if sync_swarm_rules {
-            let _ = sync_workspace_swarm_rules(&SwarmRulesSyncOptions {
-                workspace_dir: swarm_ws,
-                plugin_dir: swarm_plugin,
-                env: None,
-                force_enable: false,
-            })
-            .await;
+    let cleans_rules = !is_subagent && !plan;
+    let old_rules_fut = async move {
+        if cleans_rules {
+            let _ = tokio::task::spawn_blocking(move || remove_old_swarm_rules(&rules_ws)).await;
         }
     };
 
     let (snapshot_opt, blocking_prep_res, ()) = tokio::join!(
         build_session_snapshot(&workspace_dir, &snapshot_opts, stable_prefix_only),
         blocking_prep_fut,
-        swarm_fut,
+        old_rules_fut,
     );
     let (oversized_rule_files, lazy_tools, updater_prep, compat_notice) =
         blocking_prep_res.unwrap_or_default();

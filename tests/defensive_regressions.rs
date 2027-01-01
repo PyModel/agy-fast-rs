@@ -27,7 +27,6 @@ use agy_fast::utils::session_workspace::is_same_or_subdir;
 #[cfg(unix)]
 use agy_fast::utils::snapshot::build_workspace_snapshot;
 use agy_fast::utils::spill::is_spill_enabled;
-use agy_fast::utils::swarm_rules::{SwarmRulesSyncOptions, sync_workspace_swarm_rules};
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
 
@@ -129,39 +128,6 @@ proptest! {
         let _ = extract_symbols("fuzz.py", &input);
         let _ = extract_symbols("fuzz.json", &input);
     }
-}
-
-#[tokio::test]
-async fn s2_swarm_rules_untrusted_gitdir_does_not_write_outside() -> TestResult {
-    let tmp = tempfile::tempdir()?;
-    let home = tmp.path().join("home");
-    let work = tmp.path().join("work");
-    let plugin = tmp.path().join("plugin");
-    let external = tmp.path().join("external");
-    fs::create_dir_all(&home)?;
-    fs::create_dir_all(&work)?;
-    fs::create_dir_all(&plugin)?;
-    fs::create_dir_all(&external)?;
-    fs::write(
-        work.join(".git"),
-        format!("gitdir: {}\n", external.display()),
-    )?;
-
-    let mut env = HashMap::new();
-    env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
-    let _res = sync_workspace_swarm_rules(&SwarmRulesSyncOptions {
-        workspace_dir: work.clone(),
-        plugin_dir: plugin,
-        env: Some(env),
-        force_enable: true,
-    })
-    .await;
-
-    assert!(
-        !external.join("info").join("exclude").exists(),
-        "untrusted .git gitdir must not create external info/exclude"
-    );
-    Ok(())
 }
 
 #[cfg(unix)]

@@ -57,19 +57,6 @@ fn private_home_dir<S: std::hash::BuildHasher>(
     home_dir()
 }
 
-/// Resolve the `.gemini` base directory (`GEMINI_HOME` or `~/.gemini`), rejecting control chars.
-pub(crate) fn resolve_gemini_base_dir<S: std::hash::BuildHasher>(
-    env: Option<&HashMap<String, String, S>>,
-) -> Option<PathBuf> {
-    if let Some(raw) = env_trimmed(env, "GEMINI_HOME") {
-        if has_control_chars(&raw) {
-            return None;
-        }
-        return Some(resolve_path(&raw, None));
-    }
-    Some(private_home_dir(env, false)?.join(".gemini"))
-}
-
 /// Resolve the private `agy-fast` cache directory (and optional `subdir` such as `"spills"`
 /// or `"telemetry"`) together with every directory that must be user-owned and non-symlink.
 pub(crate) fn resolve_agy_fast_cache_dir<S: std::hash::BuildHasher>(

@@ -109,7 +109,7 @@ Antigravity 会自动在 Antigravity App、Antigravity IDE 和 Antigravity CLI�
 1. 启动新的 `agy` 会话。
 2. 运行 `/plugin`（或 `agy plugin list`），确认列出了 `agy-fast` 且状态为 `enabled`。
 3. 运行 `/mcp`，确认 `agy-fast_fast` 服务器已连接（`✓`），并带有预期的工具。
-4. 运行 `/hooks`，确认 `agy-fast-snapshot`（`SessionStart`）和 `agy-fast-routing`（`PostToolUse`、`PreInvocation`）已生效。
+4. 运行 `/hooks`，确认 `agy-fast-snapshot`（`SessionStart`）和 `agy-fast-routing`（`PostToolUse`、`PreInvocation`、`PreToolUse`）已生效。
 5. 运行 `/token-dashboard`，启动或打开本地的实时 token 与遥测仪表板（安装和更新时会自动放置 `skills/token-dashboard/SKILL.md`）。
 
 ### Antigravity 桌面 App 与 Antigravity IDE

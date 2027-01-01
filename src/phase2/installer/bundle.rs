@@ -9,7 +9,8 @@ use serde_json::{Map, Value, json};
 
 use super::{
     NATIVE_BIN_NAME, RUNTIME_FILES, config, escape_posix_single_quoted, has_control_chars,
-    is_native_mcp_command, native_binary_path, path_exists, to_compare_path, write_file_atomically,
+    is_native_mcp_command, lstat_safe, native_binary_path, path_exists, plugin_lock,
+    to_compare_path, write_file_atomically,
 };
 use crate::utils::fs_utils::{open_regular_file_sync, random_hex_bytes, resolve_path};
 
@@ -80,18 +81,20 @@ pub const fn embedded_default_rules() -> &'static str {
 /// The named hook that keeps long sessions on agy-fast (`routing-hook`).
 pub const ROUTING_HOOK_NAME: &str = "agy-fast-routing";
 
-/// `PostToolUse` counts shell searches; `PreInvocation` may inject one reminder. Both run on the
-/// critical path of a turn, so they get a short timeout and fail open.
+/// `PostToolUse` counts shell searches, `PreInvocation` may inject one reminder, and `PreToolUse` adds
+/// the CLI commands to the assignment of a swarm worker. All run on the critical path of a turn, so
+/// they get a short timeout and fail open.
 #[must_use]
 pub fn routing_hook_spec(command: &str) -> Value {
     let handler = json!({ "type": "command", "command": command, "timeout": 2 });
     json!({
         "PostToolUse": [{ "matcher": "run_command|call_mcp_tool|mcp_tool|mcp_agy-fast_.*", "hooks": [handler] }],
         "PreInvocation": [handler],
+        "PreToolUse": [{ "matcher": "swarm", "hooks": [handler] }],
     })
 }
 
-/// True when a `hooks.json` runs `routing-hook` on both of its events.
+/// True when a `hooks.json` runs `routing-hook` on all of its events.
 #[must_use]
 pub fn has_routing_hook(hooks: &Map<String, Value>) -> bool {
     let Some(spec) = hooks.get(ROUTING_HOOK_NAME) else {
@@ -102,7 +105,43 @@ pub fn has_routing_hook(hooks: &Map<String, Value>) -> bool {
             .and_then(Value::as_str)
             .is_some_and(|cmd| cmd.contains("routing-hook"))
     };
-    runs("/PostToolUse/0/hooks/0/command") && runs("/PreInvocation/0/command")
+    runs("/PostToolUse/0/hooks/0/command")
+        && runs("/PreInvocation/0/command")
+        && runs("/PreToolUse/0/hooks/0/command")
+}
+
+/// Adds the events that the `hooks.json` of an installed plugin does not run `routing-hook` on.
+///
+/// The process that installs an update is still the old version. It writes the events that it knows,
+/// so the first session of the new version has to add the others.
+pub(crate) fn add_missing_hook_events(plugin_dir: &Path) {
+    let path = plugin_dir.join("hooks.json");
+    let missing = || -> Option<Map<String, Value>> {
+        let mut hooks = config::read_json_safe(&path)?;
+        let spec = hooks.get_mut(ROUTING_HOOK_NAME)?.as_object_mut()?;
+        let command = spec.get("PreInvocation")?.pointer("/0/command")?.as_str()?;
+        let Value::Object(events) = routing_hook_spec(command) else {
+            return None;
+        };
+        let known = spec.len();
+        for (event, handlers) in events {
+            spec.entry(event).or_insert(handlers);
+        }
+        (spec.len() > known).then_some(hooks)
+    };
+    if missing().is_none()
+        || config::copied_plugin_skip_reason(plugin_dir).is_some()
+        || !lstat_safe(&path).is_some_and(|meta| meta.is_file())
+    {
+        return;
+    }
+    plugin_lock::with_free_plugin(plugin_dir, || {
+        // An update can finish before this process has the lock, so read the file again.
+        if let Some(hooks) = missing() {
+            // When this fails, the next session tries again.
+            let _ = write_pretty_json(&path, hooks);
+        }
+    });
 }
 
 #[must_use]

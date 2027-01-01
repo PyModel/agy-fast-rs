@@ -20,7 +20,6 @@ use std::time::Instant;
 use agy_fast::phase2::installer::bundle::render_installed_native_hook_command_for_os;
 use agy_fast::runtime::session_start::MAX_SNAPSHOT_BYTES;
 use agy_fast::utils::rules_profile::render_compact_plugin_rules;
-use agy_fast::utils::swarm_rules::render_workspace_swarm_rules_block;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -484,11 +483,9 @@ fn eval_pillar3_performance_token_budgets_and_compression() -> EvalResult {
         compact_rules.len() < default_rules.len(),
         "compact rules must be smaller than default rules"
     );
-    // Every turn pays for the rules, the snapshot and the optional swarm block of GEMINI.md:
-    // at most 650 tokens together.
-    let swarm_block = render_workspace_swarm_rules_block("agy-fast-mcp --cli");
-    let fixed_bytes = default_rules.len() + MAX_SNAPSHOT_BYTES + swarm_block.len();
-    assert!(fixed_bytes <= 650 * 4, "{fixed_bytes} bytes");
+    // Every turn pays for the rules and the snapshot: at most 580 tokens together.
+    let fixed_bytes = default_rules.len() + MAX_SNAPSHOT_BYTES;
+    assert!(fixed_bytes <= 580 * 4, "{fixed_bytes} bytes");
     for tool in [
         "batch_search",
         "quick_outline",
@@ -503,7 +500,7 @@ fn eval_pillar3_performance_token_budgets_and_compression() -> EvalResult {
     for text in [&default_rules, &compact_rules] {
         assert!(text.contains(r#"`agy-fast-mcp --cli pack "q"`"#), "{text}");
     }
-    for text in [&default_rules, &compact_rules, &swarm_block] {
+    for text in [&default_rules, &compact_rules] {
         assert!(text.contains("agy-fast-mcp --cli"), "{text}");
         assert!(text.contains("search "), "{text}");
         assert!(

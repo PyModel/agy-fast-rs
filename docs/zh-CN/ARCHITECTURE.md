@@ -12,7 +12,7 @@ flowchart TD
     Entry -->|"默认 stdio"| MCP["MCP stdio 服务器（NDJSON 与 Content-Length）"]
     Entry -->|"--cli <cmd>"| CLI["CLI 运行器（子智能体与 Swarm 工作智能体）"]
     Entry -->|"session-start"| Hook["SessionStart 钩子（失败放行的 JSON 快照）"]
-    Entry -->|"routing-hook"| Routing["路由钩子（PostToolUse 计数，PreInvocation 提醒）"]
+    Entry -->|"routing-hook"| Routing["路由钩子（PostToolUse 计数，PreInvocation 提醒，PreToolUse Swarm 说明）"]
     Entry -->|"install / update / doctor / uninstall"| Inst["自包含的插件安装器"]
     Entry -->|"benchmark"| Bench["离线会话记录分析器"]
     Entry -->|"dashboard"| Dash["本机回环 HTTP/SSE 实时 token 仪表板"]

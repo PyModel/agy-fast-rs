@@ -525,7 +525,7 @@ pub fn evaluate_benchmark_diagnostics(
             code: "swarm-low-coverage",
             severity: "warn",
             message: format!(
-                "Swarm worker agy-fast coverage is {}/{} ({}); workers read the workspace GEMINI.md, so run agy-fast config --swarm-rules on.",
+                "Swarm worker agy-fast coverage is {}/{} ({}); workers have no MCP tools, so run agy-fast config --swarm-rules on.",
                 cov.swarm_worker_sessions_with_agy_fast,
                 cov.swarm_worker_sessions,
                 pct(rate)
