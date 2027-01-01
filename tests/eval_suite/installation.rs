@@ -41,6 +41,10 @@ fn eval_pillar1_manifest_autoinstall_and_agy_integration() -> EvalResult {
     );
     assert_eq!(obj.get("name").and_then(Value::as_str), Some("agy-fast"));
     assert_eq!(
+        obj.get("displayName").and_then(Value::as_str),
+        Some("agy-fast-rs")
+    );
+    assert_eq!(
         obj.get("version").and_then(Value::as_str),
         Some(env!("CARGO_PKG_VERSION"))
     );
@@ -61,6 +65,30 @@ fn eval_pillar1_manifest_autoinstall_and_agy_integration() -> EvalResult {
         !prompts.is_empty() && prompts.len() <= 3,
         "suggestedPrompts must have 1..=3 entries"
     );
+    // The Antigravity app puts the chip of a plugin's only skill in front of every suggested
+    // prompt, so each prompt must be a request that the bundled skill handles.
+    for prompt in prompts {
+        let prompt = prompt
+            .as_str()
+            .ok_or("suggestedPrompts entries must be strings")?;
+        assert!(
+            prompt.to_lowercase().contains("token dashboard"),
+            "suggested prompt does not fit the token-dashboard skill: {prompt}"
+        );
+        assert!(
+            !prompt.contains("/token-dashboard"),
+            "suggested prompt repeats the skill chip that the app adds: {prompt}"
+        );
+        // A written report can replace an existing file, so the user must choose its path. A dot
+        // inside a word marks a file name, whatever verb the prompt uses.
+        assert!(
+            !prompt.to_lowercase().contains("export")
+                && !prompt
+                    .split_whitespace()
+                    .any(|word| word.trim_end_matches('.').contains('.')),
+            "suggested prompt writes a file that can replace another: {prompt}"
+        );
+    }
 
     // Repo mcp_config.json must not put unexpanded ${PLUGIN_ROOT} in "command".
     let repo_mcp: Value = serde_json::from_str(&fs::read_to_string(repo.join("mcp_config.json"))?)?;

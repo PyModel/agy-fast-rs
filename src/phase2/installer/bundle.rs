@@ -790,7 +790,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let readme = std::str::from_utf8(EMBEDDED_PLUGIN_README_MD)?;
         assert!(
-            readme.starts_with("# AGY FAST\n"),
+            readme.starts_with("# agy-fast-rs\n"),
             "plugin README must start with clean H1 heading"
         );
         for forbidden in [
