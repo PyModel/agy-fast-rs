@@ -14,8 +14,8 @@ mod lock;
 #[cfg(test)]
 pub(crate) use git::run_git_in;
 pub(crate) use git::{
-    GitExcludeLockError, GitWait, has_live_worktree_using_exclude_entry, is_deleted_dir,
-    is_needed_after_cleanup, is_safe_git_exclude_path, is_tracked_by_git, managed_exclusion_of,
+    ExclusionNeed, GitExcludeLockError, GitWait, exclusion_need, exclusion_need_after_cleanup,
+    is_deleted, is_safe_git_exclude_path, is_tracked_by_git, managed_exclusion_of,
     strip_exclude_entry, try_lock_git_exclude,
 };
 pub(crate) use lock::{SwarmRulesLock, SwarmRulesLockError, try_acquire_swarm_rules_lock};

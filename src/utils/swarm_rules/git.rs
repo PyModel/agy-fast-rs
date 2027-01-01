@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use crate::phase2::installer::agy_cli::spawn_and_capture;
+use crate::phase2::installer::agy_cli::{CapturedOutput, spawn_and_capture};
 use crate::utils::exec_utils::with_non_interactive_git_env;
 use crate::utils::fs_utils::{
     GITDIR_RE, HARDENED_GIT_CONFIG_ARGS, read_regular_file_nofollow_bounded, relative_path,
@@ -238,40 +238,49 @@ enum MainWorktree {
     Unknown,
 }
 
-/// Where the main worktree of a Git folder is. A folder named `.git` sits in it. A separate
-/// Git folder, as `git init --separate-git-dir` makes, names it in `core.worktree`.
-fn main_worktree_of(git_common_dir: &Path) -> MainWorktree {
+/// Where the main worktree of a Git folder is. A folder named `.git` sits in it. Another one can
+/// name it in `core.worktree`, as the Git folder of a submodule does.
+///
+/// Git reads its settings itself, because they can be in more than one file and have many spellings.
+fn main_worktree_of(git_common_dir: &Path, git_wait: GitWait) -> MainWorktree {
     if git_common_dir.file_name() == Some(OsStr::new(".git")) {
         return git_common_dir
             .parent()
             .map_or(MainWorktree::Unknown, |root| MainWorktree::At(root.into()));
     }
-    let Some(config) = read_regular_file_nofollow_bounded(
-        &git_common_dir.join("config"),
-        SWARM_RULES_GIT_META_MAX_BYTES,
-        false,
-    )
-    .ok()
-    .and_then(|bytes| String::from_utf8(bytes).ok()) else {
-        return MainWorktree::Unknown;
+    // `Some(None)` is a setting that this repository does not have, and `None` is no clear answer.
+    let setting = |kind: &str, key: &str| -> Option<Option<String>> {
+        // Without `--work-tree`, Git fails when the folder in `core.worktree` was deleted.
+        let at = ["--git-dir=.", "--work-tree=."];
+        let get = ["config", "--show-scope", kind, "--get", key];
+        let args = [at.as_slice(), &get].concat();
+        let args: Vec<_> = args.into_iter().map(OsString::from).collect();
+        let out = run_git(git_common_dir, &args, git_wait)?;
+        match out.status.code() {
+            Some(0) => {
+                let text = String::from_utf8(out.stdout).ok()?;
+                let (scope, value) = text.split_once('\t')?;
+                Some(matches!(scope, "local" | "worktree").then(|| value.to_owned()))
+            }
+            Some(1) => Some(None),
+            _ => None,
+        }
     };
-    let mut in_core = false;
-    let mut found = MainWorktree::Unknown;
-    for line in config.lines().map(str::trim) {
-        if line.starts_with('[') {
-            in_core = line.eq_ignore_ascii_case("[core]");
-        } else if in_core && let Some((key, value)) = line.split_once('=') {
-            let value = value.trim().trim_matches('"');
-            match key.trim().to_ascii_lowercase().as_str() {
-                "worktree" if !value.is_empty() && !has_unsafe_control_chars(value) => {
-                    return MainWorktree::At(resolve_path(value, Some(git_common_dir)));
-                }
-                "bare" if value.eq_ignore_ascii_case("true") => found = MainWorktree::None,
-                _ => {}
+    match setting("--no-type", "core.worktree") {
+        Some(Some(value)) => {
+            let value = value.trim();
+            if value.is_empty() || has_unsafe_control_chars(value) {
+                MainWorktree::Unknown
+            } else {
+                MainWorktree::At(resolve_path(value, Some(git_common_dir)))
             }
         }
+        Some(None) => match setting("--type=bool", "core.bare") {
+            Some(Some(value)) if value.trim() == "true" => MainWorktree::None,
+            _ => MainWorktree::Unknown,
+        },
+        None => MainWorktree::Unknown,
     }
-    found
 }
 
 /// How long a cleanup waits for Git: for each answer, and for all of them together.
@@ -302,78 +311,109 @@ impl GitWait {
     }
 }
 
-/// Whether the exclusion hides `file`, in the worktree at `root`, for agy-fast: the file has the
-/// managed block and Git does not track it. The line may not hide a file of the user.
-fn needs_exclusion(root: &Path, file: &Path, git_wait: GitWait) -> bool {
-    path_present_or_unreadable(file)
-        && !is_file_of_user(file)
-        && is_in_index(root, file, git_wait) != Some(true)
+/// Whether a worktree still needs the exclusion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExclusionNeed {
+    No,
+    Yes,
+    /// Git or the Git folder does not say. The exclusion and its record have to stay.
+    Unclear,
 }
 
-/// Whether the exclusion covers a file in a worktree. `gone_file` is the missing file of its record.
-pub(crate) fn has_live_worktree_using_exclude_entry(
+/// Whether the exclusion hides `file`, in the worktree at `root`, for agy-fast: the file has the
+/// managed block and Git does not track it. The line may not hide a file of the user.
+///
+/// Version 0.18 added no exclusion for a worktree whose `.git` is a link, and no cleanup of a file in
+/// it finds the line. So the line is never for that file.
+fn need_of_file(root: &Path, file: &Path, git_wait: GitWait) -> ExclusionNeed {
+    let is_linked_git = std::fs::symlink_metadata(root.join(".git"))
+        .is_ok_and(|meta| meta.file_type().is_symlink());
+    if is_linked_git || !path_present_or_unreadable(file) || is_file_of_user(file) {
+        return ExclusionNeed::No;
+    }
+    match is_in_index(root, file, git_wait) {
+        Some(true) => ExclusionNeed::No,
+        Some(false) => ExclusionNeed::Yes,
+        None => ExclusionNeed::Unclear,
+    }
+}
+
+/// Whether the exclusion covers a file in a worktree. For `known_files`, see
+/// [`main_worktree_with`].
+pub(crate) fn exclusion_need(
     exclude_path: &Path,
     entry: &str,
-    gone_file: Option<&Path>,
+    known_files: &[PathBuf],
     git_wait: GitWait,
-) -> bool {
-    let main = gone_file.and_then(main_worktree_for);
-    has_worktree_file(exclude_path, entry, main, |root, file| {
-        needs_exclusion(root, file, git_wait)
+) -> ExclusionNeed {
+    need_of_worktrees(exclude_path, entry, known_files, git_wait, |root, file| {
+        need_of_file(root, file, git_wait)
     })
 }
 
-/// The root of the main worktree, from a `file` in it. The Git folder does not always name it, for
-/// example after `git init --separate-git-dir`. Without a known one, the folder of `file` takes its
-/// place, and only the linked worktrees count.
-fn main_worktree_for(file: &Path) -> Option<PathBuf> {
-    let dir = file.parent()?;
-    let main = resolve_git_repo_info_sync(dir).filter(|info| info.is_main_worktree);
-    Some(main.map_or_else(|| dir.to_path_buf(), |info| info.repo_root))
-}
-
-/// Whether another worktree needs the exclusion after the cleanup of `file`. The record of the other
+/// Whether another worktree needs the exclusion after the cleanup of `own`. The record of the other
 /// file, of this Gemini home or of another one, then removes the line.
 ///
 /// A worktree on a volume that is away counts, because its file comes back with the volume. Its root
 /// is then missing, or an empty mount point without `.git`.
-pub(crate) fn is_needed_after_cleanup(
+pub(crate) fn exclusion_need_after_cleanup(
     exclude_path: &Path,
     entry: &str,
-    file: &Path,
+    own: &Path,
+    known_files: &[PathBuf],
     git_wait: GitWait,
-) -> bool {
-    let main = main_worktree_for(file);
-    let own = path_compare_key(&file.to_string_lossy());
-    has_worktree_file(exclude_path, entry, main, |root, file| {
-        path_compare_key(&file.to_string_lossy()) != own
-            && (needs_exclusion(root, file, git_wait)
-                || (!path_present_or_unreadable(&root.join(".git"))
-                    && (path_present_or_unreadable(root) || !is_deleted_dir(root))))
+) -> ExclusionNeed {
+    let own = path_compare_key(&own.to_string_lossy());
+    need_of_worktrees(exclude_path, entry, known_files, git_wait, |root, file| {
+        let is_away = || !path_present_or_unreadable(&root.join(".git")) && !is_deleted(root);
+        if path_compare_key(&file.to_string_lossy()) == own {
+            ExclusionNeed::No
+        } else if is_away() {
+            ExclusionNeed::Yes
+        } else {
+            need_of_file(root, file, git_wait)
+        }
     })
 }
 
-/// Whether `needs_entry` is true for the root of a worktree and the path of `entry` in it.
-/// Anything unclear counts as a need. `main_if_unknown` is the main worktree for a Git folder that
-/// does not name it.
-fn has_worktree_file(
+/// The root of the main worktree of a Git folder, when one of `files` is in it. The Git folder does
+/// not always name it, for example after `git init --separate-git-dir`.
+fn main_worktree_with(files: &[PathBuf], git_common_dir: &Path) -> Option<PathBuf> {
+    let git = std::fs::canonicalize(git_common_dir).ok()?;
+    let is_git = |dir: &Path| std::fs::canonicalize(dir).is_ok_and(|dir| dir == git);
+    files.iter().find_map(|file| {
+        let mut dirs = file.parent()?.ancestors();
+        let root = dirs.find(|dir| path_present_or_unreadable(&dir.join(".git")))?;
+        // `.git` can also be a link to the Git folder, which agy-fast does not follow elsewhere.
+        let is_main = is_git(&root.join(".git"))
+            || resolve_git_repo_info_sync(root)
+                .is_some_and(|info| info.is_main_worktree && is_git(&info.git_common_dir));
+        is_main.then(|| root.to_path_buf())
+    })
+}
+
+/// The first need that `need_of` finds for the root of a worktree and the path of `entry` in it.
+fn need_of_worktrees(
     exclude_path: &Path,
     entry: &str,
-    main_if_unknown: Option<PathBuf>,
-    needs_entry: impl Fn(&Path, &Path) -> bool,
-) -> bool {
+    known_files: &[PathBuf],
+    git_wait: GitWait,
+    need_of: impl Fn(&Path, &Path) -> ExclusionNeed,
+) -> ExclusionNeed {
+    use ExclusionNeed::{No, Unclear};
+
     const MAX_WORKTREE_SCAN: usize = 256;
     let Some(info_dir) = exclude_path.parent() else {
-        return false;
+        return No;
     };
     if info_dir.file_name() != Some(OsStr::new("info")) {
-        return false;
+        return No;
     }
     let Some(git_common_dir) = info_dir.parent() else {
-        return false;
+        return No;
     };
     if !is_real_dir(git_common_dir) || !is_valid_git_head(git_common_dir) {
-        return false;
+        return No;
     }
     let rel = entry.trim().trim_start_matches('/');
     if rel.is_empty()
@@ -382,38 +422,37 @@ fn has_worktree_file(
             .components()
             .any(|c| !matches!(c, std::path::Component::Normal(_)))
     {
-        return true;
+        return Unclear;
     }
-    let is_used = |root: &Path| needs_entry(root, &root.join(rel));
-    let main_root = match main_worktree_of(git_common_dir) {
-        MainWorktree::At(root) => Some(root),
-        MainWorktree::None => None,
-        MainWorktree::Unknown => {
-            // Without a root, the line may still cover a file in it.
-            let Some(root) = main_if_unknown else {
-                return true;
-            };
-            Some(root)
-        }
+    let need_in = |root: &Path| need_of(root, &root.join(rel));
+    let (main_root, otherwise) = match main_worktree_of(git_common_dir, git_wait) {
+        MainWorktree::At(root) => (Some(root), No),
+        MainWorktree::None => (None, No),
+        MainWorktree::Unknown => match main_worktree_with(known_files, git_common_dir) {
+            Some(root) => (Some(root), No),
+            // The line may still cover a file in the main worktree.
+            None => (None, Unclear),
+        },
     };
-    if main_root.is_some_and(|root| is_used(&root)) {
-        return true;
+    match main_root.map_or(No, |root| need_in(&root)) {
+        No => {}
+        need => return need,
     }
     let worktrees_dir = git_common_dir.join("worktrees");
     match std::fs::symlink_metadata(&worktrees_dir) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return false,
+        Err(e) if e.kind() == ErrorKind::NotFound => return otherwise,
         Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
-        _ => return true,
+        _ => return Unclear,
     }
     let Ok(read_dir) = std::fs::read_dir(&worktrees_dir) else {
-        return true;
+        return Unclear;
     };
     for (idx, wt_res) in read_dir.enumerate() {
         if idx >= MAX_WORKTREE_SCAN {
-            return true;
+            return Unclear;
         }
         let Ok(wt) = wt_res else {
-            return true;
+            return Unclear;
         };
         let gitdir_file = wt.path().join("gitdir");
         let bytes = match read_regular_file_nofollow_bounded(
@@ -423,32 +462,35 @@ fn has_worktree_file(
         ) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(_) => return true,
+            Err(_) => return Unclear,
         };
         let Ok(raw) = std::str::from_utf8(&bytes) else {
-            return true;
+            return Unclear;
         };
         let trimmed = raw.trim();
         if trimmed.is_empty() || has_unsafe_control_chars(trimmed) {
-            return true;
+            return Unclear;
         }
         let gitdir_path = resolve_path(trimmed, Some(&wt.path()));
         let Some(wt_root) = gitdir_path.parent() else {
-            return true;
+            return Unclear;
         };
-        if is_used(wt_root) {
-            return true;
+        match need_in(wt_root) {
+            No => {}
+            need => return need,
         }
     }
-    false
+    otherwise
 }
 
-/// Whether the missing `dir` was deleted: its parent still holds something else. Without that, the
-/// volume that holds `dir` can be away.
-pub(crate) fn is_deleted_dir(dir: &Path) -> bool {
-    dir.parent()
-        .and_then(|parent| std::fs::read_dir(parent).ok())
-        .is_some_and(|mut listing| matches!(listing.next(), Some(Ok(_))))
+/// Whether `path` was deleted: it is missing, and its folder still holds something else. Without
+/// that, the volume that holds `path` can be away.
+pub(crate) fn is_deleted(path: &Path) -> bool {
+    !path_present_or_unreadable(path)
+        && path
+            .parent()
+            .and_then(|parent| std::fs::read_dir(parent).ok())
+            .is_some_and(|mut listing| matches!(listing.next(), Some(Ok(_))))
 }
 
 /// The managed exclusion that covers `file` now. A record does not always name it, because another
@@ -507,22 +549,12 @@ fn is_file_of_user(path: &Path) -> bool {
     })
 }
 
-/// Whether Git tracks `file` in the worktree at `root`. An exclusion does nothing for such a file.
-/// `None` when Git gives no clear answer in time.
-fn is_in_index(root: &Path, file: &Path, git_wait: GitWait) -> Option<bool> {
+/// Runs Git in `dir`. `None` when it does not start or does not end in time.
+fn run_git(dir: &Path, args: &[OsString], git_wait: GitWait) -> Option<CapturedOutput> {
     let wait = git_wait.left();
     if wait.is_zero() {
         return None;
     }
-    let rel = file.strip_prefix(root).ok()?;
-    // Git finds a tracked `gemini.md` for `GEMINI.md` where both names are the same file.
-    let is_case_folded = cfg!(any(target_os = "windows", target_os = "macos"));
-    let mut pathspec = OsString::from(if is_case_folded {
-        ":(top,literal,icase)"
-    } else {
-        ":(top,literal)"
-    });
-    pathspec.push(to_posix_path(rel));
     // A Git hook of another repository can set the variables of Git, such as `GIT_DIR`.
     let env = with_non_interactive_git_env(None)
         .into_iter()
@@ -530,9 +562,8 @@ fn is_in_index(root: &Path, file: &Path, git_wait: GitWait) -> Option<bool> {
     let mut git = Command::new("git");
     git.args(HARDENED_GIT_CONFIG_ARGS)
         .arg("-C")
-        .arg(root)
-        .args(["ls-files", "--error-unmatch", "--"])
-        .arg(pathspec)
+        .arg(dir)
+        .args(args)
         .env_clear()
         .envs(env)
         .env("GIT_TERMINAL_PROMPT", "0");
@@ -542,7 +573,23 @@ fn is_in_index(root: &Path, file: &Path, git_wait: GitWait) -> Option<bool> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         git.creation_flags(CREATE_NO_WINDOW);
     }
-    let out = spawn_and_capture(&mut git, None, wait, "git").ok()?;
+    spawn_and_capture(&mut git, None, wait, "git").ok()
+}
+
+/// Whether Git tracks `file` in the worktree at `root`. An exclusion does nothing for such a file.
+/// `None` when Git gives no clear answer in time.
+fn is_in_index(root: &Path, file: &Path, git_wait: GitWait) -> Option<bool> {
+    let rel = file.strip_prefix(root).ok()?;
+    // Git finds a tracked `gemini.md` for `GEMINI.md` where both names are the same file.
+    let is_case_folded = cfg!(any(target_os = "windows", target_os = "macos"));
+    let mut pathspec = OsString::from(if is_case_folded {
+        ":(top,literal,icase)"
+    } else {
+        ":(top,literal)"
+    });
+    pathspec.push(to_posix_path(rel));
+    let args = ["ls-files", "--error-unmatch", "--"].map(OsString::from);
+    let out = run_git(root, &[args.as_slice(), &[pathspec]].concat(), git_wait)?;
     // 1 means that no tracked file matches. Any other failure says nothing about the file.
     match out.status.code() {
         Some(0) => Some(true),
@@ -599,47 +646,81 @@ mod tests {
     fn a_separate_git_folder_still_guards_the_file_in_its_main_worktree() -> std::io::Result<()> {
         let tmp = tempfile::tempdir()?;
         let (git, main) = (tmp.path().join("metadata"), tmp.path().join("main"));
-        std::fs::create_dir_all(git.join("info"))?;
         std::fs::create_dir(&main)?;
-        std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n")?;
+        let folder = git.to_string_lossy();
+        assert!(run_git_in(
+            &main,
+            &["init", "-q", "--separate-git-dir", &folder]
+        )?);
         let exclude = git.join("info/exclude");
-        let config = |text: String| std::fs::write(git.join("config"), text);
+        let need = || exclusion_need(&exclude, "/GEMINI.md", &[], WAIT);
+        // `git init` writes this line, and Git reads no extension without it.
+        let version = "[core]\n\trepositoryformatversion = 0\n";
+        let config = |text: String| std::fs::write(git.join("config"), version.to_owned() + &text);
 
-        // `git init --separate-git-dir` records the worktree in the configuration.
+        // `core.worktree` names the main worktree, for example in a submodule.
         config(format!(
             "[core]\n\tbare = false\n\tworktree = {}\n",
-            main.display()
+            to_posix_path(&main)
         ))?;
-        assert!(!has_live_worktree_using_exclude_entry(
-            &exclude,
-            "/GEMINI.md",
-            None,
-            WAIT
-        ));
+        assert_eq!(need(), ExclusionNeed::No);
         let block = format!("{SWARM_RULES_START_MARKER}\ncli\n{SWARM_RULES_END_MARKER}\n");
         std::fs::write(main.join("GEMINI.md"), block)?;
-        assert!(has_live_worktree_using_exclude_entry(
-            &exclude,
-            "/GEMINI.md",
-            None,
-            WAIT
-        ));
+        assert_eq!(need(), ExclusionNeed::Yes);
+        // The user deleted the checkout of a submodule. Its Git folder stays.
+        config("[core]\n\tworktree = ../gone\n".to_owned())?;
+        assert_eq!(need(), ExclusionNeed::No);
         // A bare repository has no main worktree.
         config("[core]\n\tbare = true\n".to_owned())?;
-        assert!(!has_live_worktree_using_exclude_entry(
-            &exclude,
-            "/GEMINI.md",
-            None,
-            WAIT
-        ));
-        // Nothing says where the main worktree is: keep the exclusion.
+        assert_eq!(need(), ExclusionNeed::No);
+        // `git init --separate-git-dir` leaves it out. Only a file in the main worktree shows it.
         config("[core]\n\tbare = false\n".to_owned())?;
-        assert!(has_live_worktree_using_exclude_entry(
-            &exclude,
-            "/GEMINI.md",
-            None,
-            WAIT
-        ));
+        assert_eq!(need(), ExclusionNeed::Unclear);
+        let known = main.join("GEMINI.md");
+        assert_eq!(
+            exclusion_need(&exclude, "/GEMINI.md", &[known], WAIT),
+            ExclusionNeed::Yes
+        );
+        // Git reads the second file only with this extension, and its values come last.
+        let second = git.join("config.worktree");
+        std::fs::write(&second, "[core]\n\tbare = true\n")?;
+        assert_eq!(need(), ExclusionNeed::Unclear);
+        config("[core]\n\tbare = false\n[extensions]\n\tworktreeConfig = true\n".to_owned())?;
+        assert_eq!(need(), ExclusionNeed::No);
+        config("[core]\n\tbare = true\n[extensions]\n\tworktreeConfig = true\n".to_owned())?;
+        std::fs::write(&second, "[core]\n\tbare = false\n")?;
+        assert_eq!(need(), ExclusionNeed::Unclear);
+        // Every spelling that Git accepts, and values that it refuses.
+        for (line, expected) in [
+            ("bare", ExclusionNeed::No),
+            ("bare = yes", ExclusionNeed::No),
+            ("bare = On", ExclusionNeed::No),
+            ("bare = 1", ExclusionNeed::No),
+            ("bare = \"true\" # no worktree", ExclusionNeed::No),
+            ("bare =", ExclusionNeed::Unclear),
+            ("bare = no", ExclusionNeed::Unclear),
+            ("bare = off ; yes", ExclusionNeed::Unclear),
+            ("bare = 0", ExclusionNeed::Unclear),
+            ("bare = \"true#false\"", ExclusionNeed::Unclear),
+            ("bare = maybe", ExclusionNeed::Unclear),
+            ("worktree", ExclusionNeed::Unclear),
+            ("worktree =", ExclusionNeed::Unclear),
+        ] {
+            config(format!("[core]\n\t{line}\n"))?;
+            assert_eq!(need(), expected, "{line}");
+        }
+        std::fs::write(&second, "[core]\n\tbare = true\n")?;
+        config("[core]\n\tbare = false\n[extensions]\n\tworktreeConfig = on\n".to_owned())?;
+        assert_eq!(need(), ExclusionNeed::No);
+        config("[core]\n\tbare = false\n".to_owned())?;
+        // A file of another repository shows nothing about this one.
+        let stranger = tmp.path().join("stranger");
+        std::fs::create_dir(&stranger)?;
+        assert!(run_git_in(&stranger, &["init", "-q"])?);
+        assert_eq!(
+            exclusion_need(&exclude, "/GEMINI.md", &[stranger.join("GEMINI.md")], WAIT),
+            ExclusionNeed::Unclear
+        );
         Ok(())
     }
 
@@ -666,6 +747,27 @@ mod tests {
         ));
         assert!(!outside.exists());
         Ok(())
+    }
+
+    #[test]
+    fn strip_exclude_entry_ignores_end_marker_before_start() {
+        let with_sibling = format!(
+            "{SWARM_RULES_EXCLUDE_END}\n{SWARM_RULES_EXCLUDE_START}\nGEMINI.md\nOTHER.md\n{SWARM_RULES_EXCLUDE_END}\n"
+        );
+        let (changed, next) = strip_exclude_entry(&with_sibling, "GEMINI.md");
+        assert!(changed);
+        assert!(next.starts_with(&format!("{SWARM_RULES_EXCLUDE_END}\n")));
+        assert!(next.contains("OTHER.md"));
+        assert!(!next.contains("GEMINI.md"));
+
+        let sole_entry = format!(
+            "{SWARM_RULES_EXCLUDE_END}\n{SWARM_RULES_EXCLUDE_START}\nGEMINI.md\n{SWARM_RULES_EXCLUDE_END}\n"
+        );
+        let (changed_sole, next_sole) = strip_exclude_entry(&sole_entry, "GEMINI.md");
+        assert!(changed_sole);
+        assert!(!next_sole.contains("GEMINI.md"));
+        assert!(!next_sole.contains(SWARM_RULES_EXCLUDE_START));
+        assert_eq!(next_sole.trim(), SWARM_RULES_EXCLUDE_END);
     }
 
     #[test]
