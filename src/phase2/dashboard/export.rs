@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::fs;
 use std::path::Path;
+use std::{fs, io};
 
 use super::{
     DashboardSnapshot, EMBED_APP_JS, EMBED_INDEX_HTML, EMBED_STYLE_CSS, serialize_snapshot_compact,
@@ -55,13 +55,37 @@ pub fn render_offline_export_html(snapshot: &DashboardSnapshot) -> Result<String
     Ok(html)
 }
 
+fn existing_export_error(output_path: &Path) -> String {
+    format!(
+        "{} already exists. Choose another path, or add --force to replace it.",
+        output_path.display()
+    )
+}
+
+/// Fail when `output_path` exists, before the caller does the slow work of a snapshot.
+///
+/// This only saves time. The commit in [`write_offline_export_file`] makes the decision.
+pub(super) fn refuse_existing_export(output_path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(output_path) {
+        Ok(_) => Err(existing_export_error(output_path)),
+        Err(_) => Ok(()),
+    }
+}
+
 /// Atomically write a self-contained offline HTML dashboard to `output_path`.
+///
+/// An existing file is replaced only when `replace` is true.
 pub fn write_offline_export_file(
     output_path: &Path,
     snapshot: &DashboardSnapshot,
+    replace: bool,
 ) -> Result<usize, String> {
     let html = render_offline_export_html(snapshot)?;
-    let bytes = html.as_bytes();
+    commit_export(output_path, html.as_bytes(), replace)?;
+    Ok(html.len())
+}
+
+fn commit_export(output_path: &Path, bytes: &[u8], replace: bool) -> Result<(), String> {
     if let Some(parent) = output_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -74,9 +98,54 @@ pub fn write_offline_export_file(
         .unwrap_or_else(|| Path::new("."));
     let mut tmp = tempfile::NamedTempFile::new_in(tmp_dir)
         .map_err(|err| format!("Failed to create temporary export file: {err}"))?;
-    std::io::Write::write_all(&mut tmp, bytes)
+    io::Write::write_all(&mut tmp, bytes)
         .map_err(|err| format!("Failed to write export HTML: {err}"))?;
-    tmp.persist(output_path)
-        .map_err(|err| format!("Failed to finalize export file: {}", err.error))?;
-    Ok(bytes.len())
+    let committed = if replace {
+        tmp.persist(output_path)
+    } else {
+        tmp.persist_noclobber(output_path)
+    };
+    match committed {
+        Ok(_) => Ok(()),
+        Err(err) if !replace && err.error.kind() == io::ErrorKind::AlreadyExists => {
+            Err(existing_export_error(output_path))
+        }
+        Err(err) => Err(format!("Failed to finalize export file: {}", err.error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::commit_export;
+    use std::fs;
+
+    /// The commit itself refuses, so a file that appears after the early check is safe too.
+    #[test]
+    fn the_commit_keeps_a_file_that_appeared_meanwhile() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("report.html");
+        fs::write(&target, "newer")?;
+
+        let refused = commit_export(&target, b"report", false);
+        assert!(refused.is_err_and(|err| err.contains("--force")));
+        assert_eq!(fs::read_to_string(&target)?, "newer");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1, "temporary file left");
+
+        commit_export(&target, b"report", true)?;
+        assert_eq!(fs::read_to_string(&target)?, "report");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_counts_as_an_existing_file() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("report.html");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &target)?;
+
+        assert!(super::refuse_existing_export(&target).is_err());
+        assert!(commit_export(&target, b"report", false).is_err());
+        assert!(fs::symlink_metadata(&target)?.is_symlink());
+        Ok(())
+    }
 }

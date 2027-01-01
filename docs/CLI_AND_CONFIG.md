@@ -189,9 +189,11 @@ Installed plugins also register the **`/token-dashboard`** slash command (`skill
 
 ```sh
 agy-fast dashboard [--port <N>] [--days <N> | --since <TIME>] [--until <TIME>] [--no-open]
-agy-fast dashboard --export report.html [--days 7]
+agy-fast dashboard --export report.html [--force] [--days 7]
 agy-fast dashboard --json [--days 7]
 ```
+
+`--export` does not replace an existing file: it exits with code 1 and leaves the file unchanged. Add `--force` to replace it.
 
 Token savings are reported in two strictly separated channels and are never merged into one unlabeled total:
 - **Measured direct savings**: byte compression for usable answers, including failing check results (`ceil(max(0, raw_bytes - emitted_bytes) / 4)`). Failed reads and rolled-back edits receive no credit. `spilled_bytes` includes diagnostics written to disk. Truncating out-of-bounds messages saves no tokens.

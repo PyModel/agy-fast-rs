@@ -187,9 +187,11 @@ Antigravity 可以在沙箱中运行 shell 命令，禁止写入 `~/.gemini` 之
 
 ```sh
 agy-fast dashboard [--port <N>] [--days <N> | --since <TIME>] [--until <TIME>] [--no-open]
-agy-fast dashboard --export report.html [--days 7]
+agy-fast dashboard --export report.html [--force] [--days 7]
 agy-fast dashboard --json [--days 7]
 ```
+
+`--export` 不会替换已有文件：命令以退出码 1 结束，原文件保持不变。如需替换，请添加 `--force`。
 
 节省的 token 分为两个严格独立的类别报告，绝不合并成一个没有标注的总数：
 - **实测直接节省**：仅计算有效结果的字节压缩，含未通过的检查。读取失败和已回滚的编辑不计入节省量（`ceil(max(0, raw_bytes - emitted_bytes) / 4)`）。`spilled_bytes` 包含写入磁盘的诊断信息。截短越界提示不会增加节省量。
