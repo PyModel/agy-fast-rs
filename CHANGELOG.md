@@ -14,19 +14,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Features
 
-* **swarm:** give new swarm workers the CLI commands in their assignment ([df76288](https://github.com/PyModel/agy-fast-rs/commit/df7628808cb3b2bd2e31fbc7ce00e93758d5bed8))
+* **swarm:** give new swarm workers the CLI commands in their assignment ([df76288](https://github.com/PyModel/agy-fast-rs/commit/df7628808cb3b2bd2e31fbc7ce00e93758d5bed8)) by @elkaix
 
 
 ### Bug Fixes
 
-* **dashboard:** export to exFAT and FAT volumes, and reject a folder ([97262e1](https://github.com/PyModel/agy-fast-rs/commit/97262e1191b98314d7c001dcc99de23b3fbb01c3))
-* **dashboard:** keep an existing file on export ([a44fdf9](https://github.com/PyModel/agy-fast-rs/commit/a44fdf91b17b4e3928b34dcefd31d236087f71cb))
-* **plugin:** make the suggested prompts fit the token-dashboard skill ([6015a45](https://github.com/PyModel/agy-fast-rs/commit/6015a45e4fb88fdc263fc0d9036aeac706086ae3))
-* **plugin:** make the suggested prompts fit the token-dashboard skill ([f2c6ade](https://github.com/PyModel/agy-fast-rs/commit/f2c6ade1cb4cfe8e6588ef024a271daf77c31e92))
-* **plugin:** suggest no dashboard export ([79c7ed3](https://github.com/PyModel/agy-fast-rs/commit/79c7ed3f54fbb509f2ff752b7b32e9c9c97a4078))
-* **swarm:** ask Git after the locks and keep unclear old records ([48e7a0f](https://github.com/PyModel/agy-fast-rs/commit/48e7a0f8306da8c6203a76611b9857525b7e4e89))
-* **swarm:** leave a hooks.json that Git tracks as it is ([70ebed1](https://github.com/PyModel/agy-fast-rs/commit/70ebed1515a47e4aef4ec70a174954fe318d9cbe))
-* **swarm:** release old records whose file is already gone ([4c54642](https://github.com/PyModel/agy-fast-rs/commit/4c54642dbd0d50b5564c82bc7c1023950dbaaa5d))
+* **dashboard:** export to exFAT and FAT volumes, and reject a folder ([97262e1](https://github.com/PyModel/agy-fast-rs/commit/97262e1191b98314d7c001dcc99de23b3fbb01c3)) by @elkaix
+* **dashboard:** keep an existing file on export ([a44fdf9](https://github.com/PyModel/agy-fast-rs/commit/a44fdf91b17b4e3928b34dcefd31d236087f71cb)) by @elkaix
+* **plugin:** make the suggested prompts fit the token-dashboard skill ([6015a45](https://github.com/PyModel/agy-fast-rs/commit/6015a45e4fb88fdc263fc0d9036aeac706086ae3)) by @elkaix
+* **plugin:** make the suggested prompts fit the token-dashboard skill ([f2c6ade](https://github.com/PyModel/agy-fast-rs/commit/f2c6ade1cb4cfe8e6588ef024a271daf77c31e92)) by @elkaix
+* **plugin:** suggest no dashboard export ([79c7ed3](https://github.com/PyModel/agy-fast-rs/commit/79c7ed3f54fbb509f2ff752b7b32e9c9c97a4078)) by @elkaix
+* **swarm:** ask Git after the locks and keep unclear old records ([48e7a0f](https://github.com/PyModel/agy-fast-rs/commit/48e7a0f8306da8c6203a76611b9857525b7e4e89)) by @elkaix
+* **swarm:** leave a hooks.json that Git tracks as it is ([70ebed1](https://github.com/PyModel/agy-fast-rs/commit/70ebed1515a47e4aef4ec70a174954fe318d9cbe)) by @elkaix
+* **swarm:** release old records whose file is already gone ([4c54642](https://github.com/PyModel/agy-fast-rs/commit/4c54642dbd0d50b5564c82bc7c1023950dbaaa5d)) by @elkaix
 
 ## [0.18.0](https://github.com/PyModel/agy-fast-rs/compare/v0.17.0...v0.18.0) (2026-12-31)
 
