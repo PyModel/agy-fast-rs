@@ -4,6 +4,20 @@ All notable changes to `agy-fast-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.1](https://github.com/PyModel/agy-fast-rs/compare/v0.19.0...v0.19.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **swarm:** keep an exclusion whose need is unclear ([943156f](https://github.com/PyModel/agy-fast-rs/commit/943156f8ad5eed3504abedc40db4f027f4000740))
+* **swarm:** keep an exclusion whose need is unclear ([1179c62](https://github.com/PyModel/agy-fast-rs/commit/1179c62e600a039349956b8ec2111c634f0a7ff0))
+* **swarm:** read every boolean that Git accepts ([e343f5d](https://github.com/PyModel/agy-fast-rs/commit/e343f5de42f989f665e9cd5d4860f5e2032a76ef))
+
+
+### Code Refactoring
+
+* **swarm:** let Git read the settings of a separate Git folder ([1ec0651](https://github.com/PyModel/agy-fast-rs/commit/1ec06513c40deac1d82d39b18fbb7b3dad5e7d17))
+
 ## [0.19.0](https://github.com/PyModel/agy-fast-rs/compare/v0.18.0...v0.19.0) (2027-01-01)
 
 
