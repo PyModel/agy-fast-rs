@@ -779,6 +779,12 @@ fn a_cleanup_keeps_a_line_that_an_unknown_main_worktree_can_need() -> TestResult
         Ok(fs::read_to_string(metadata.join("info/exclude"))?.contains("/GEMINI.md"))
     };
 
+    // A setting of the user says nothing about this repository.
+    fs::write(f.home.join(".gitconfig"), "[core]\n\tbare = true\n")?;
+    let mut config = fs::read_to_string(metadata.join("config"))?;
+    config = config.replace("bare = false", "");
+    fs::write(metadata.join("config"), config)?;
+
     let out = f.disable()?;
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let note = cleanup_note(&out)?;
