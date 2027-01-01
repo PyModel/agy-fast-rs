@@ -259,7 +259,7 @@ agy-fast doctor --tune
 
 遵循 Antigravity 官方 v1 schema（`https://antigravity.google/schemas/v1/plugin.json`）。只包含有效的 schema 字段（`$schema`、`name`、`displayName`、`version`、`description`、`logo`、`author`、`homepage`、`repository`、`license`、`keywords`、`suggestedPrompts`）。
 
-当插件只有一个 skill 时，Antigravity App 会在每条建议提示词前自动加上该 skill 的标签。因此每条 `suggestedPrompts` 都是针对 `token-dashboard` skill 的请求，并且不重复写 `/token-dashboard`。
+当插件只有一个 skill 时，Antigravity App 会在每条建议提示词前自动加上该 skill 的标签。因此每条 `suggestedPrompts` 都是针对 `token-dashboard` skill 的请求，并且不重复写 `/token-dashboard`。由于 `--export` 会替换已有文件，所有条目都不会触发导出。
 
 ### `mcp_config.json`
 

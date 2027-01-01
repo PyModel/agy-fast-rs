@@ -79,6 +79,11 @@ fn eval_pillar1_manifest_autoinstall_and_agy_integration() -> EvalResult {
             !prompt.contains("/token-dashboard"),
             "suggested prompt repeats the skill chip that the app adds: {prompt}"
         );
+        // An export replaces an existing file, so the user must choose its path.
+        assert!(
+            !prompt.to_lowercase().contains("export"),
+            "suggested prompt starts an export that can replace a file: {prompt}"
+        );
     }
 
     // Repo mcp_config.json must not put unexpanded ${PLUGIN_ROOT} in "command".
