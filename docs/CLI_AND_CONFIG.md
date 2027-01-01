@@ -261,6 +261,8 @@ agy-fast doctor --tune
 
 Follows the official Antigravity v1 schema (`https://antigravity.google/schemas/v1/plugin.json`). Only valid schema fields are included (`$schema`, `name`, `displayName`, `version`, `description`, `logo`, `author`, `homepage`, `repository`, `license`, `keywords`, `suggestedPrompts`).
 
+The Antigravity app puts the chip of a plugin's only skill in front of every suggested prompt. Each `suggestedPrompts` entry is therefore a request for the `token-dashboard` skill, and it does not repeat `/token-dashboard`.
+
 ### `mcp_config.json`
 
 Antigravity does **not** expand `${PLUGIN_ROOT}` or `${PLUGIN_DATA}` inside `"command"` (only inside `"args"`, `"env"`, and `"cwd"`).
