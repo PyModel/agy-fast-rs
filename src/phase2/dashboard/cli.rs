@@ -14,7 +14,7 @@ use crate::phase2::benchmark::{
 use crate::phase2::telemetry::read_all_sources;
 use crate::utils::telemetry::is_telemetry_enabled;
 
-use super::export::write_offline_export_file;
+use super::export::{refuse_existing_export, write_offline_export_file};
 use super::ledger::{
     DashboardSnapshot, StageTimings, TranscriptCorpusCache, TranscriptStatus,
     build_dashboard_snapshot_shared, serialize_snapshot_compact,
@@ -36,7 +36,7 @@ fn print_dashboard_help() -> Result<(), String> {
         "agy-fast dashboard — zero-dependency live local telemetry & token ledger\n\n\
          Usage:\n  \
          agy-fast dashboard [--port <N>] [--days <N> | --since <TIME>] [--until <TIME>] [--no-open]\n  \
-         agy-fast dashboard --export <FILE.html> [--days <N> | --since <TIME>] [--until <TIME>]\n  \
+         agy-fast dashboard --export <FILE.html> [--force] [--days <N> | --since <TIME>] [--until <TIME>]\n  \
          agy-fast dashboard --json [--days <N> | --since <TIME>] [--until <TIME>]\n\n\
          Options:\n  \
          --port <N>          Loopback port on 127.0.0.1 (default: 4878, fallback ephemeral)\n  \
@@ -45,6 +45,7 @@ fn print_dashboard_help() -> Result<(), String> {
          --until <TIME>      Inclusive upper time bound\n  \
          --no-open           Do not attempt to open the system browser\n  \
          --export <FILE>     Write a self-contained offline HTML report and exit\n  \
+         --force             Let --export replace an existing file\n  \
          --json              Emit the unified DashboardSnapshot JSON and exit\n  \
          -h, --help          Show this help text",
     )
@@ -61,6 +62,7 @@ struct DashboardCliArgs {
     until_ms: Option<i64>,
     no_open: bool,
     export_path: Option<PathBuf>,
+    force: bool,
     json_mode: bool,
 }
 
@@ -97,6 +99,7 @@ fn parse_cli_args(args: &[String]) -> Result<DashboardCliArgs, String> {
             "-h" | "--help" if eq.is_none() => parsed.show_help = true,
             "--no-open" if eq.is_none() => parsed.no_open = true,
             "--json" if eq.is_none() => parsed.json_mode = true,
+            "--force" if eq.is_none() => parsed.force = true,
             "--port" => {
                 let val = take_arg(args, &mut i, eq, flag)?;
                 let port = val
@@ -140,6 +143,10 @@ fn parse_cli_args(args: &[String]) -> Result<DashboardCliArgs, String> {
             }
             "--export" => {
                 let val = take_arg(args, &mut i, eq, flag)?;
+                // `--export --force` has no file name. `--export=--force` still names such a file.
+                if eq.is_none() && val.starts_with("--") {
+                    return Err(format!("missing value after {flag}"));
+                }
                 parsed.export_path = Some(PathBuf::from(val));
             }
             other => {
@@ -156,6 +163,9 @@ fn parse_cli_args(args: &[String]) -> Result<DashboardCliArgs, String> {
     }
     if parsed.json_mode && parsed.export_path.is_some() {
         return Err("--json cannot be combined with --export".to_owned());
+    }
+    if parsed.force && parsed.export_path.is_none() {
+        return Err("--force needs --export".to_owned());
     }
     Ok(parsed)
 }
@@ -302,8 +312,9 @@ fn run_dashboard_inner(args: &[String]) -> Result<(), String> {
     }
 
     if let Some(export_path) = parsed.export_path {
+        refuse_existing_export(&export_path, parsed.force)?;
         let snapshot = build_sync_snapshot(window);
-        let bytes = write_offline_export_file(&export_path, &snapshot)?;
+        let bytes = write_offline_export_file(&export_path, &snapshot, parsed.force)?;
         return write_report(
             io::stdout().lock(),
             &format!(

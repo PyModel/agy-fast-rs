@@ -187,9 +187,11 @@ Antigravity 可以在沙箱中运行 shell 命令，禁止写入 `~/.gemini` 之
 
 ```sh
 agy-fast dashboard [--port <N>] [--days <N> | --since <TIME>] [--until <TIME>] [--no-open]
-agy-fast dashboard --export report.html [--days 7]
+agy-fast dashboard --export report.html [--force] [--days 7]
 agy-fast dashboard --json [--days 7]
 ```
+
+`--export` 不会替换已有文件：命令以退出码 1 结束，原文件保持不变。如需替换，请添加 `--force`。
 
 节省的 token 分为两个严格独立的类别报告，绝不合并成一个没有标注的总数：
 - **实测直接节省**：仅计算有效结果的字节压缩，含未通过的检查。读取失败和已回滚的编辑不计入节省量（`ceil(max(0, raw_bytes - emitted_bytes) / 4)`）。`spilled_bytes` 包含写入磁盘的诊断信息。截短越界提示不会增加节省量。
@@ -259,7 +261,7 @@ agy-fast doctor --tune
 
 遵循 Antigravity 官方 v1 schema（`https://antigravity.google/schemas/v1/plugin.json`）。只包含有效的 schema 字段（`$schema`、`name`、`displayName`、`version`、`description`、`logo`、`author`、`homepage`、`repository`、`license`、`keywords`、`suggestedPrompts`）。
 
-当插件只有一个 skill 时，Antigravity App 会在每条建议提示词前自动加上该 skill 的标签。因此每条 `suggestedPrompts` 都是针对 `token-dashboard` skill 的请求，并且不重复写 `/token-dashboard`。由于 `--export` 会替换已有文件，所有条目都不会触发导出。
+当插件只有一个 skill 时，Antigravity App 会在每条建议提示词前自动加上该 skill 的标签。因此每条 `suggestedPrompts` 都是针对 `token-dashboard` skill 的请求，并且不重复写 `/token-dashboard`。报告的保存位置应由用户决定，因此所有条目都不会触发导出。
 
 ### `mcp_config.json`
 
