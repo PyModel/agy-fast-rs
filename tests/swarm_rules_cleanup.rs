@@ -166,10 +166,13 @@ impl Fixture {
         cmd.current_dir(dir)
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
-            .env("AGY_FAST_AUTO_UPDATE", "off");
+            .env("AGY_FAST_AUTO_UPDATE", "off")
+            .env("AGY_FAST_TELEMETRY", "0");
         for key in [
             "GEMINI_HOME",
             "AGY_FAST_CACHE_DIR",
+            "AGY_FAST_SPILL_DIR",
+            "AGY_FAST_TELEMETRY_DIR",
             "AGY_FAST_SWARM_RULES",
             "AGY_FAST_INVOKED_AS",
         ] {
@@ -281,6 +284,46 @@ fn a_session_leaves_a_tracked_file_and_plan_mode_leaves_everything() -> TestResu
     let out = f.disable()?;
     assert!(out.status.success(), "{out:?}");
     assert!(!f.gemini().exists() && !f.state().exists());
+    Ok(())
+}
+
+/// The user can add the file to Git while the session waits for another agy-fast process.
+#[test]
+fn a_session_asks_git_again_after_it_waited_for_the_lock() -> TestResult {
+    let f = Fixture::with_created_file()?;
+    let lock = hold_exclusive_lock(&f.cache().join("swarm-rules-state.lock"))?;
+    std::thread::scope(|scope| -> TestResult {
+        let session = scope.spawn(|| f.session(&f.repo, "Fix the bug").map_err(|e| e.to_string()));
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        f.git(&f.repo, &["add", "-f", "GEMINI.md"])?;
+        drop(lock);
+        session.join().map_err(|_| "the session panicked")??;
+        Ok(())
+    })?;
+    assert_eq!(fs::read_to_string(f.gemini())?, old_block());
+    assert_eq!(f.entries()?.len(), 1);
+    Ok(())
+}
+
+/// An old record does not name the exclusion. Without the record, nothing would remove the line.
+#[test]
+fn a_session_keeps_an_old_record_while_the_exclusions_are_unreadable() -> TestResult {
+    let f = Fixture::with_created_file()?;
+    let mut entries = f.entries()?;
+    for key in ["excludePath", "excludeEntry"] {
+        entries[0].as_object_mut().ok_or("no record")?.remove(key);
+    }
+    f.save_entries(&entries)?;
+    let readable = fs::read(f.exclude())?;
+    fs::write(f.exclude(), [b"# \xff\n".as_slice(), &readable].concat())?;
+    f.session(&f.repo, "Fix the bug")?;
+    assert!(f.gemini().exists());
+    assert_eq!(f.entries()?.len(), 1);
+
+    fs::write(f.exclude(), &readable)?;
+    f.session(&f.repo, "Fix the bug")?;
+    assert!(!f.gemini().exists() && !f.state().exists());
+    assert!(!f.excludes()?.contains("/GEMINI.md"));
     Ok(())
 }
 

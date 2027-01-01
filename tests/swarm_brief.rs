@@ -24,7 +24,11 @@ fn real_home(tmp: &tempfile::TempDir) -> std::io::Result<PathBuf> {
 }
 
 fn agy(home: &Path) -> Command {
-    let mut cmd = Command::new(BIN);
+    agy_at(Path::new(BIN), home)
+}
+
+fn agy_at(bin: &Path, home: &Path) -> Command {
+    let mut cmd = Command::new(bin);
     cmd.current_dir(home)
         .env("HOME", home)
         .env("USERPROFILE", home)
@@ -34,6 +38,7 @@ fn agy(home: &Path) -> Command {
     for key in [
         "GEMINI_HOME",
         "AGY_FAST_CACHE_DIR",
+        "AGY_FAST_SPILL_DIR",
         "AGY_FAST_TELEMETRY_DIR",
         "AGY_FAST_SWARM_RULES",
         "AGY_FAST_INVOKED_AS",
@@ -142,13 +147,10 @@ fn a_session_adds_the_hook_that_an_older_version_did_not_install() -> TestResult
         let bin = plugin
             .join("bin")
             .join(Path::new(BIN).file_name().ok_or("no name")?);
-        let mut child = Command::new(bin)
-            .current_dir(&home)
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
-            .env("AGY_FAST_AUTO_UPDATE", "off")
-            .env_remove("GEMINI_HOME")
-            .env_remove("AGY_FAST_CACHE_DIR")
+        let mut child = agy_at(&bin, &home)
+            // The session asks Git.
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("AGY_FAST_TELEMETRY", "0")
             .arg("session-start")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -178,12 +180,19 @@ fn a_session_adds_the_hook_that_an_older_version_did_not_install() -> TestResult
     // A team shares the plugin in its repository.
     fs::write(&path, old.to_string())?;
     let git = |args: &[&str]| {
-        Command::new("git")
-            .current_dir(&home)
+        let mut cmd = Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("GIT_")
+            {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.current_dir(&home)
             .env("HOME", &home)
             .env("USERPROFILE", &home)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_INDEX_FILE")
             .args(args)
             .status()
     };

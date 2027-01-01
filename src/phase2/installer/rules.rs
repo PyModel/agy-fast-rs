@@ -297,6 +297,8 @@ impl CleanupScope {
     /// too: one without a file, or one of a worktree that was deleted.
     fn workspace(file: PathBuf) -> Self {
         let exclude = managed_exclusion_of(&file)
+            .ok()
+            .flatten()
             .map(|line| path_compare_key(&line.exclude_path.to_string_lossy()));
         Self {
             workspace: Some((file, exclude)),
@@ -346,7 +348,6 @@ pub(crate) fn remove_old_swarm_rules(workspace: &Path) {
         && is_writable_dir(workspace)
         // Only a run that the user started can say that agy-fast leaves a link or a folder alone.
         && lstat_safe(&file).is_none_or(|st| st.is_file())
-        && is_tracked_by_git(&file, scope.git_wait) == Some(false)
     {
         // When this fails, the next session in this workspace tries again.
         let _ = cleanup_tracked_home(&home, &scope);
@@ -500,7 +501,7 @@ fn cleanup_tracked_home(
     let (covered, mut rem): (Vec<_>, Vec<_>) =
         entries.drain(..).partition(|entry| scope.covers(entry));
     for entry in covered {
-        match clean_tracked_entry(&entry, scope.git_wait, &mut s) {
+        match clean_tracked_entry(&entry, scope, &mut s) {
             Ok(left_in_place) => s.problems.extend(left_in_place),
             Err(pending) => {
                 s.problems.push(pending);
@@ -579,7 +580,7 @@ fn replace_unchanged(path: &Path, previous: &str, next: Option<&str>) -> Result<
 /// no later run could clean it. `Err(_)` says why the entry stays for a later run.
 fn clean_tracked_entry(
     entry: &Value,
-    git_wait: Duration,
+    scope: &CleanupScope,
     s: &mut SwarmCleanupSummary,
 ) -> Result<Vec<String>, String> {
     let text = |key: &str| entry.get(key).and_then(Value::as_str);
@@ -598,7 +599,8 @@ fn clean_tracked_entry(
     let unrecorded = file
         .filter(|_| text("excludePath").is_none())
         .filter(|fp| lstat_safe(fp).is_some_and(|st| st.is_file()))
-        .and_then(managed_exclusion_of);
+        .map_or(Ok(None), managed_exclusion_of)
+        .map_err(|(path, e)| failed(&path, "could not be read", &e))?;
     let (exclude, item) = unrecorded.as_ref().map_or_else(
         || {
             let item = text("excludeEntry").map_or("", str::trim);
@@ -648,6 +650,14 @@ fn clean_tracked_entry(
                     .map_err(|e| failed(fp, "could not be read", &e))?;
                 let res = strip_rules_blocks(&raw);
                 if res.removed {
+                    // A session start was not asked to change a file that the user shares. This
+                    // check comes after the locks, because the user can add the file meanwhile.
+                    if scope.workspace.is_some()
+                        && is_tracked_by_git(fp, scope.git_wait) != Some(false)
+                    {
+                        let cause = "Git tracks it or gives no clear answer";
+                        return Err(failed(fp, "was not changed", &cause));
+                    }
                     let created = entry.get("createdFile").and_then(Value::as_bool);
                     if created == Some(true) && res.is_empty {
                         replace_unchanged(fp, &raw, None)
@@ -701,13 +711,13 @@ fn clean_tracked_entry(
             if occupied
                 && let Some(fp) = file
                 && !item.is_empty()
-                && is_needed_after_cleanup(ep, item, fp, git_wait)
+                && is_needed_after_cleanup(ep, item, fp, scope.git_wait)
             {
                 return Ok(left_in_place);
             }
             if !occupied
                 && !item.is_empty()
-                && has_live_worktree_using_exclude_entry(ep, item, git_wait)
+                && has_live_worktree_using_exclude_entry(ep, item, scope.git_wait)
             {
                 return Err(format!(
                     "{}: its '{item}' line still covers a file in that repository. agy-fast removes the line when that file is gone.",

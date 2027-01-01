@@ -105,7 +105,9 @@ EOF
 
 ## Swarm workers
 
-Antigravity gives Swarm workers no MCP tools, no plugin rules, no plugin hooks and no startup snapshot. They do get the assignment that the lead writes. When the lead adds a worker, a `PreToolUse` hook puts a short note with the `agy-fast-mcp --cli` commands at the end of that assignment. Antigravity shows the change to the lead. The hook leaves three kinds of calls as they are: a `narrator` or `monitor`, an assignment that already has the commands, and every call in a plan-mode session. `agy-fast config --swarm-rules off` turns the note off. After an update from 0.18 or earlier, the first session adds the hook to the installed `hooks.json`, and later sessions use it.
+Antigravity gives Swarm workers no MCP tools, no plugin rules, no plugin hooks and no startup snapshot. They do get the assignment that the lead writes. When the lead adds a worker, a `PreToolUse` hook puts a short note with the `agy-fast-mcp --cli` commands at the end of that assignment. Antigravity shows the change to the lead. The hook leaves three kinds of calls as they are: a `narrator` or `monitor`, an assignment that already has the commands, and every call in a plan-mode session. `agy-fast config --swarm-rules off` turns the note off, unless `AGY_FAST_SWARM_RULES=on` is set: the variable comes before the saved setting.
+
+After an update from 0.18 or earlier, the first session that is not in plan mode adds the hook to the installed `hooks.json`, and later sessions use it. A `hooks.json` stays as it is when Git tracks it or gives no clear answer. Update a plugin that your team keeps in a repository there. `agy-fast doctor` warns when the hook is missing.
 
 ### Blocks from earlier versions
 

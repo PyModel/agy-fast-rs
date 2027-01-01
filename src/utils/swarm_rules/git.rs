@@ -148,26 +148,34 @@ pub(crate) fn try_lock_git_exclude(
 }
 
 /// Whether the managed lines of the exclude file have the entry.
-fn has_managed_line(target: &ManagedExclusion) -> bool {
+///
+/// # Errors
+///
+/// Fails when the file cannot be read, or has managed lines that are not clear.
+fn has_managed_line(target: &ManagedExclusion) -> std::io::Result<bool> {
     if !is_safe_git_exclude_path(&target.exclude_path) {
-        return false;
+        return Ok(false);
     }
     let raw = read_regular_file_nofollow_bounded(
         &target.exclude_path,
         SWARM_RULES_TARGET_MAX_BYTES,
         false,
     );
-    raw.is_ok_and(|raw| {
-        std::str::from_utf8(&raw).is_ok_and(|text| {
-            find_marked_span(text, SWARM_RULES_EXCLUDE_START, SWARM_RULES_EXCLUDE_END).is_some_and(
-                |(start, end)| {
-                    text[start..end]
-                        .lines()
-                        .any(|line| line.trim() == target.entry)
-                },
-            )
-        })
-    })
+    let raw = match raw {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        raw => raw?,
+    };
+    if memchr::memmem::find(&raw, SWARM_RULES_EXCLUDE_START.as_bytes()).is_none() {
+        return Ok(false);
+    }
+    let text = std::str::from_utf8(&raw)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let span = find_marked_span(text, SWARM_RULES_EXCLUDE_START, SWARM_RULES_EXCLUDE_END);
+    Ok(span.is_some_and(|(start, end)| {
+        text[start..end]
+            .lines()
+            .any(|line| line.trim() == target.entry)
+    }))
 }
 
 /// Removes one entry of the managed block, and the block with its last entry.
@@ -414,21 +422,36 @@ pub(crate) fn is_deleted_dir(dir: &Path) -> bool {
 
 /// The managed exclusion that covers `file` now. A record does not always name it, because another
 /// worktree or another home can add the line after the last session of the record.
-pub(crate) fn managed_exclusion_of(file: &Path) -> Option<ManagedExclusion> {
-    let dir = canonicalize_dir_sync(file.parent()?);
-    let info = resolve_git_repo_info_sync(&dir)?;
-    let rel = relative_path(&info.repo_root, &dir.join(file.file_name()?));
+///
+/// # Errors
+///
+/// Names the exclude file when it does not show whether the line is there.
+pub(crate) fn managed_exclusion_of(
+    file: &Path,
+) -> Result<Option<ManagedExclusion>, (PathBuf, std::io::Error)> {
+    let Some((parent, name)) = file.parent().zip(file.file_name()) else {
+        return Ok(None);
+    };
+    let dir = canonicalize_dir_sync(parent);
+    let Some(info) = resolve_git_repo_info_sync(&dir) else {
+        return Ok(None);
+    };
+    let rel = relative_path(&info.repo_root, &dir.join(name));
     let target = ManagedExclusion {
         exclude_path: info.git_common_dir.join("info/exclude"),
         entry: format!("/{}", to_posix_path(&rel).trim_start_matches('/')),
     };
-    has_managed_line(&target).then_some(target)
+    match has_managed_line(&target) {
+        Ok(is_there) => Ok(is_there.then_some(target)),
+        Err(cause) => Err((target.exclude_path, cause)),
+    }
 }
 
 /// Whether the repository around `file` tracks it. `None` when that is not clear, for example because
 /// Git is missing, refuses the repository or takes too long.
 pub(crate) fn is_tracked_by_git(file: &Path, git_wait: Duration) -> Option<bool> {
-    let dir = canonicalize_dir_sync(file.parent()?);
+    // Not `canonicalize_dir_sync`: it drops a space at the end, which is a valid part of a name.
+    let dir = std::fs::canonicalize(file.parent()?).ok()?;
     let Some(info) = resolve_git_repo_info_sync(&dir) else {
         let has_git = |dir: &Path| path_present_or_unreadable(&dir.join(".git"));
         return (!dir.ancestors().any(has_git)).then_some(false);
@@ -498,6 +521,33 @@ mod tests {
     use super::*;
 
     const WAIT: Duration = Duration::from_secs(10);
+
+    #[cfg(unix)]
+    #[test]
+    fn git_is_asked_about_a_folder_whose_name_ends_with_a_space() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let git = |args: &[&str]| {
+            let env = with_non_interactive_git_env(None)
+                .into_iter()
+                .filter(|(key, _)| !key.to_ascii_uppercase().starts_with("GIT_"));
+            Command::new("git")
+                .current_dir(tmp.path())
+                .env_clear()
+                .envs(env)
+                .args(args)
+                .status()
+        };
+        assert!(git(&["init", "-q"])?.success());
+        for dir in ["plugin", "plugin "] {
+            std::fs::create_dir(tmp.path().join(dir))?;
+            std::fs::write(tmp.path().join(dir).join("hooks.json"), "{}")?;
+        }
+        assert!(git(&["add", "-f", "plugin /hooks.json"])?.success());
+        let is_tracked = |file: &str| is_tracked_by_git(&tmp.path().join(file), WAIT);
+        assert_eq!(is_tracked("plugin /hooks.json"), Some(true));
+        assert_eq!(is_tracked("plugin/hooks.json"), Some(false));
+        Ok(())
+    }
 
     #[test]
     fn a_separate_git_folder_still_guards_the_file_in_its_main_worktree() -> std::io::Result<()> {

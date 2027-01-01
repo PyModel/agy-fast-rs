@@ -109,7 +109,26 @@ pub fn has_routing_hook(hooks: &Map<String, Value>) -> bool {
     };
     runs("/PostToolUse/0/hooks/0/command")
         && runs("/PreInvocation/0/command")
-        && runs("/PreToolUse/0/hooks/0/command")
+        && runs_before_swarm(spec)
+}
+
+/// The user can change the matcher of the hook or put other hooks beside it.
+fn runs_before_swarm(spec: &Value) -> bool {
+    let selects_swarm = |group: &Value| match group.get("matcher").and_then(Value::as_str) {
+        None | Some("" | "*") => true,
+        Some(matcher) => {
+            regex::Regex::new(&format!("^(?:{matcher})$")).is_ok_and(|re| re.is_match("swarm"))
+        }
+    };
+    let list = |value: &Value, key: &str| value.get(key).and_then(Value::as_array).cloned();
+    list(spec, "PreToolUse")
+        .into_iter()
+        .flatten()
+        .filter(selects_swarm)
+        .filter_map(|group| list(&group, "hooks"))
+        .flatten()
+        .filter_map(|hook| Some(hook.get("command")?.as_str()?.contains("routing-hook")))
+        .any(|is_ours| is_ours)
 }
 
 /// Adds the events that the `hooks.json` of an installed plugin does not run `routing-hook` on.
@@ -726,6 +745,29 @@ pub fn apply_native_install_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hook_counts_only_when_it_runs_before_a_swarm_call() {
+        let is_complete = |groups: Value| {
+            let mut spec = routing_hook_spec("agy-fast-mcp routing-hook");
+            spec["PreToolUse"] = groups;
+            has_routing_hook(&Map::from_iter([(ROUTING_HOOK_NAME.to_owned(), spec)]))
+        };
+        let group = |matcher: &str, command: &str| json!({ "matcher": matcher, "hooks": [{ "type": "command", "command": command }] });
+        let ours = "agy-fast-mcp routing-hook";
+        for matcher in ["swarm", "run_command|swarm", ".*", "*", ""] {
+            assert!(is_complete(json!([group(matcher, ours)])), "{matcher:?}");
+        }
+        for matcher in ["run_command", "swarm_x", "("] {
+            assert!(!is_complete(json!([group(matcher, ours)])), "{matcher:?}");
+        }
+        assert!(!is_complete(json!([group("swarm", "other")])));
+        assert!(is_complete(json!([
+            group("swarm", "other"),
+            group("swarm", ours)
+        ])));
+        assert!(!is_complete(json!([])));
+    }
 
     #[test]
     fn sync_staged_dir_rolls_back_atomically_without_stray_temp_files()

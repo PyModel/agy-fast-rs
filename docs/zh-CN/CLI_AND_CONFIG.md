@@ -105,7 +105,9 @@ EOF
 
 ## Swarm 工作智能体
 
-Antigravity 不向 Swarm 工作智能体提供 MCP 工具、插件规则、插件钩子或启动快照，但它们会收到主智能体编写的任务说明。主智能体添加工作智能体时，`PreToolUse` 钩子会在该任务说明末尾加上一段简短的 `agy-fast-mcp --cli` 命令说明。Antigravity 会向主智能体显示这项更改。以下三类调用保持不变：`narrator` 或 `monitor`、已包含这些命令的任务说明，以及计划模式会话中的所有调用。`agy-fast config --swarm-rules off` 可关闭此说明。从 0.18 或更早版本更新后，第一个会话会把该钩子加入已安装的 `hooks.json`，之后的会话会使用它。
+Antigravity 不向 Swarm 工作智能体提供 MCP 工具、插件规则、插件钩子或启动快照，但它们会收到主智能体编写的任务说明。主智能体添加工作智能体时，`PreToolUse` 钩子会在该任务说明末尾加上一段简短的 `agy-fast-mcp --cli` 命令说明。Antigravity 会向主智能体显示这项更改。以下三类调用保持不变：`narrator` 或 `monitor`、已包含这些命令的任务说明，以及计划模式会话中的所有调用。`agy-fast config --swarm-rules off` 可关闭此说明；但如果设置了 `AGY_FAST_SWARM_RULES=on`，则以该环境变量为准，它优先于已保存的设置。
+
+从 0.18 或更早版本更新后，第一个非计划模式的会话会把该钩子加入已安装的 `hooks.json`，之后的会话会使用它。如果 `hooks.json` 已由 Git 跟踪，或 Git 没有给出明确答复，该文件保持不变。如果团队把插件保存在仓库中，请在该仓库中更新插件。缺少该钩子时，`agy-fast doctor` 会发出警告。
 
 ### 早期版本写入的区块
 
