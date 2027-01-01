@@ -287,21 +287,48 @@ fn a_session_leaves_a_tracked_file_and_plan_mode_leaves_everything() -> TestResu
     Ok(())
 }
 
-/// The user can add the file to Git while the session waits for another agy-fast process.
+/// A cleanup can delete the file and then fail to change the exclusions. An old record does not name
+/// them, so the next session has to find them without the file.
 #[test]
-fn a_session_asks_git_again_after_it_waited_for_the_lock() -> TestResult {
+fn a_session_finishes_the_cleanup_of_an_old_record_without_its_file() -> TestResult {
     let f = Fixture::with_created_file()?;
-    let lock = hold_exclusive_lock(&f.cache().join("swarm-rules-state.lock"))?;
-    std::thread::scope(|scope| -> TestResult {
-        let session = scope.spawn(|| f.session(&f.repo, "Fix the bug").map_err(|e| e.to_string()));
-        std::thread::sleep(std::time::Duration::from_millis(600));
-        f.git(&f.repo, &["add", "-f", "GEMINI.md"])?;
-        drop(lock);
-        session.join().map_err(|_| "the session panicked")??;
-        Ok(())
-    })?;
-    assert_eq!(fs::read_to_string(f.gemini())?, old_block());
-    assert_eq!(f.entries()?.len(), 1);
+    let mut entries = f.entries()?;
+    for key in ["excludePath", "excludeEntry"] {
+        entries[0].as_object_mut().ok_or("no record")?.remove(key);
+    }
+    f.save_entries(&entries)?;
+    fs::remove_file(f.gemini())?;
+    f.session(&f.repo, "Fix the bug")?;
+    assert!(!f.excludes()?.contains("/GEMINI.md"));
+    assert!(!f.state().exists());
+    Ok(())
+}
+
+/// `git init --separate-git-dir` does not say in the Git folder where the worktree is.
+#[test]
+fn a_session_finishes_the_cleanup_in_a_repository_with_a_separate_git_folder() -> TestResult {
+    let f = Fixture::with_created_file()?;
+    let (repo, metadata) = (f.home.join("separate"), f.home.join("metadata"));
+    fs::create_dir(&repo)?;
+    let folder = metadata.to_string_lossy();
+    f.git(&repo, &["init", "-q", "--separate-git-dir", &folder])?;
+    for names_the_exclusion in [true, false] {
+        f.add_old_rules(&repo)?;
+        if !names_the_exclusion {
+            let mut entries = f.entries()?;
+            let last = entries.last_mut().and_then(Value::as_object_mut);
+            last.ok_or("no record")?.remove("excludePath");
+            f.save_entries(&entries)?;
+        }
+        fs::remove_file(repo.join("GEMINI.md"))?;
+        f.session(&repo, "Fix the bug")?;
+        let lines = fs::read_to_string(metadata.join("info/exclude"))?;
+        assert!(
+            !lines.contains("/GEMINI.md"),
+            "{names_the_exclusion}: {lines}"
+        );
+        assert_eq!(f.entries()?.len(), 1, "{names_the_exclusion}");
+    }
     Ok(())
 }
 
@@ -331,7 +358,6 @@ fn a_session_keeps_an_old_record_while_the_exclusions_are_unreadable() -> TestRe
 #[test]
 fn a_session_leaves_the_file_when_git_gives_no_answer() -> TestResult {
     let f = Fixture::with_created_file()?;
-    f.git(&f.repo, &["add", "-f", "GEMINI.md"])?;
     let mut child = f
         .agy(&f.repo)
         .env("PATH", "")

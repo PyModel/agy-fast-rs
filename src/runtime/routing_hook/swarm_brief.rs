@@ -60,9 +60,9 @@ pub(super) fn pre_tool_use(payload: &Value, started: Instant) -> String {
     }
     let note = note(&resolve_swarm_cli_command(&default_plugin_root(), None));
     let response = json!({ "overwrite": { "brief": format!("{}\n\n{note}", brief.trim_end()) } });
-    // The lead wrote the rest of the assignment, so only the note is a cost of agy-fast.
-    emit_reminder_telemetry("swarm_brief", payload, started, note.len());
-    format!("{response}\n")
+    let line = format!("{response}\n");
+    emit_reminder_telemetry("swarm_brief", payload, started, line.len());
+    line
 }
 
 #[cfg(test)]

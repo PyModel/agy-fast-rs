@@ -29,7 +29,7 @@ use crate::utils::rules_profile::{
 };
 use crate::utils::session_workspace::canonicalize_dir_sync;
 use crate::utils::swarm_rules::{
-    GitExcludeLockError, SWARM_RULES_END_MARKER, SWARM_RULES_EXCLUDE_END,
+    GitExcludeLockError, GitWait, SWARM_RULES_END_MARKER, SWARM_RULES_EXCLUDE_END,
     SWARM_RULES_EXCLUDE_START, SWARM_RULES_START_MARKER, SWARM_RULES_STATE_FILENAME,
     SwarmRulesLock, SwarmRulesLockError, has_live_worktree_using_exclude_entry, is_deleted_dir,
     is_needed_after_cleanup, is_safe_git_exclude_path, is_tracked_by_git, is_writable_dir,
@@ -284,13 +284,13 @@ pub fn inspect_swarm_rules_status() -> Value {
 struct CleanupScope {
     /// The file of one workspace, and the Git exclusion that covers it. `None` is every entry.
     workspace: Option<(PathBuf, Option<String>)>,
-    git_wait: Duration,
+    git_wait: GitWait,
 }
 
 impl CleanupScope {
     const ALL: Self = Self {
         workspace: None,
-        git_wait: Duration::from_secs(10),
+        git_wait: GitWait::each(Duration::from_secs(10)),
     };
 
     /// The entry of `file`. An entry that only keeps the exclusion of `file` in place belongs to it
@@ -302,8 +302,9 @@ impl CleanupScope {
             .map(|line| path_compare_key(&line.exclude_path.to_string_lossy()));
         Self {
             workspace: Some((file, exclude)),
-            // The host stops a session start after 5 s, and the session then has no snapshot.
-            git_wait: Duration::from_secs(1),
+            // The host stops a session start after 5 s, and the session then has no snapshot. The
+            // total also covers the wait for the locks.
+            git_wait: GitWait::each(Duration::from_secs(1)).within(Duration::from_secs(3)),
         }
     }
 
@@ -595,10 +596,11 @@ fn clean_tracked_entry(
     };
     // A detached exclusion belongs to a previous workspace at this path, and has no file.
     let file = text("filePath").filter(|fp| !fp.is_empty()).map(Path::new);
-    // The last cleanup of a file with the block removes the line, whichever record it is in.
+    // The last cleanup of a file with the block removes the line, whichever record it is in. The
+    // file can be gone already, when an earlier run deleted it and then failed on the exclusion.
     let unrecorded = file
         .filter(|_| text("excludePath").is_none())
-        .filter(|fp| lstat_safe(fp).is_some_and(|st| st.is_file()))
+        .filter(|fp| lstat_safe(fp).is_none_or(|st| st.is_file()))
         .map_or(Ok(None), managed_exclusion_of)
         .map_err(|(path, e)| failed(&path, "could not be read", &e))?;
     let (exclude, item) = unrecorded.as_ref().map_or_else(
@@ -717,7 +719,7 @@ fn clean_tracked_entry(
             }
             if !occupied
                 && !item.is_empty()
-                && has_live_worktree_using_exclude_entry(ep, item, scope.git_wait)
+                && has_live_worktree_using_exclude_entry(ep, item, file, scope.git_wait)
             {
                 return Err(format!(
                     "{}: its '{item}' line still covers a file in that repository. agy-fast removes the line when that file is gone.",
@@ -738,6 +740,51 @@ fn clean_tracked_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::swarm_rules::run_git_in;
+
+    /// The cleanup itself asks Git, under its locks. An answer from before the locks can be old,
+    /// because the user can add the file to Git while the cleanup waits.
+    #[test]
+    fn a_workspace_cleanup_asks_git_after_it_has_the_locks() -> std::io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = fs::canonicalize(tmp.path())?;
+        let (cache, repo) = (root.join("cache"), root.join("repo"));
+        for dir in [&cache, &repo] {
+            fs::create_dir(dir)?;
+        }
+        let home = ResolvedCacheDir {
+            cache_dir: cache.clone(),
+            target_dir: cache.clone(),
+            strict_dirs: vec![cache.clone()],
+        };
+        let git = |args: &[&str]| run_git_in(&repo, args);
+        let file = repo.join("GEMINI.md");
+        let block = format!("{SWARM_RULES_START_MARKER}\ncli\n{SWARM_RULES_END_MARKER}\n");
+        fs::write(&file, &block)?;
+        assert!(git(&["init", "-q"])? && git(&["add", "-f", "GEMINI.md"])?);
+        let state = json!({ "version": 1, "entries": [
+            { "workspaceDir": repo, "filePath": file, "createdFile": true }
+        ]});
+        fs::write(cache.join(SWARM_RULES_STATE_FILENAME), state.to_string())?;
+
+        let scope = || CleanupScope {
+            git_wait: CleanupScope::ALL.git_wait,
+            ..CleanupScope::workspace(file.clone())
+        };
+        let tracked = cleanup_tracked_home(&home, &scope())?;
+        assert_eq!(tracked.remaining_entries, 1);
+        assert!(
+            tracked.problems[0].contains("Git tracks it"),
+            "{:?}",
+            tracked.problems
+        );
+        assert_eq!(fs::read_to_string(&file)?, block);
+
+        assert!(git(&["rm", "-q", "--cached", "-f", "GEMINI.md"])?);
+        assert_eq!(cleanup_tracked_home(&home, &scope())?.deleted_files, 1);
+        assert!(!file.exists());
+        Ok(())
+    }
 
     #[test]
     fn a_cleanup_keeps_a_changed_file_and_the_permissions() -> Result<(), String> {

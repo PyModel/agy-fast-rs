@@ -101,6 +101,13 @@ fn a_new_worker_gets_the_commands_after_its_assignment() -> TestResult {
     )?;
     assert_eq!(events.matches(r#""tool":"swarm_brief""#).count(), 1);
     assert!(!events.contains("Own `src/a.rs`"), "{events}");
+    let event = events
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .find(|event| event.as_ref().is_ok_and(|e| e["tool"] == "swarm_brief"))
+        .ok_or("no event")??;
+    // Like every hook event, it counts the whole line that the hook printed.
+    assert_eq!(event["emitted_bytes"], reply.to_string().len() + 1);
     Ok(())
 }
 

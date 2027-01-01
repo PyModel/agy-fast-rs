@@ -11,8 +11,10 @@ use serde_json::Value;
 
 mod git;
 mod lock;
+#[cfg(test)]
+pub(crate) use git::run_git_in;
 pub(crate) use git::{
-    GitExcludeLockError, has_live_worktree_using_exclude_entry, is_deleted_dir,
+    GitExcludeLockError, GitWait, has_live_worktree_using_exclude_entry, is_deleted_dir,
     is_needed_after_cleanup, is_safe_git_exclude_path, is_tracked_by_git, managed_exclusion_of,
     strip_exclude_entry, try_lock_git_exclude,
 };
@@ -32,7 +34,6 @@ pub const SWARM_RULES_EXCLUDE_END: &str = "# agy-fast:swarm-cli:end";
 pub const SWARM_RULES_STATE_FILENAME: &str = "swarm-rules-state.json";
 pub const ANTIGRAVITY_RULE_CAP_BYTES: u64 = 24_000;
 
-const SWARM_RULES_TARGET_MAX_BYTES: u64 = 256 * 1024;
 const SWARM_RULES_GIT_META_MAX_BYTES: u64 = 8 * 1024;
 
 /// Result of [`strip_marked_block`].

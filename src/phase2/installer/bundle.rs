@@ -14,7 +14,7 @@ use super::{
     to_compare_path, write_file_atomically,
 };
 use crate::utils::fs_utils::{open_regular_file_sync, random_hex_bytes, resolve_path};
-use crate::utils::swarm_rules::is_tracked_by_git;
+use crate::utils::swarm_rules::{GitWait, is_tracked_by_git};
 
 const EMBEDDED_RULES_AGENTS_MD: &str = include_str!("../../../rules/AGENTS.md");
 const EMBEDDED_HOOKS_JSON: &[u8] = include_bytes!("../../../hooks.json");
@@ -154,7 +154,7 @@ pub(crate) fn add_missing_hook_events(plugin_dir: &Path) {
     if missing().is_none()
         || config::copied_plugin_skip_reason(plugin_dir).is_some()
         || !lstat_safe(&path).is_some_and(|meta| meta.is_file())
-        || is_tracked_by_git(&path, Duration::from_secs(1)) != Some(false)
+        || is_tracked_by_git(&path, GitWait::each(Duration::from_secs(1))) != Some(false)
     {
         return;
     }

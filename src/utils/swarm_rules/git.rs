@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::phase2::installer::agy_cli::spawn_and_capture;
 use crate::utils::exec_utils::with_non_interactive_git_env;
@@ -16,9 +16,8 @@ use crate::utils::session_workspace::canonicalize_dir_sync;
 
 use super::{
     ManagedExclusion, SWARM_RULES_END_MARKER, SWARM_RULES_EXCLUDE_END, SWARM_RULES_EXCLUDE_START,
-    SWARM_RULES_GIT_META_MAX_BYTES, SWARM_RULES_START_MARKER, SWARM_RULES_TARGET_MAX_BYTES,
-    find_marked_span, has_unsafe_control_chars, is_real_dir, is_valid_git_head, path_compare_key,
-    strip_marked_block,
+    SWARM_RULES_GIT_META_MAX_BYTES, SWARM_RULES_START_MARKER, find_marked_span,
+    has_unsafe_control_chars, is_real_dir, is_valid_git_head, path_compare_key, strip_marked_block,
 };
 
 struct GitRepoInfo {
@@ -158,7 +157,7 @@ fn has_managed_line(target: &ManagedExclusion) -> std::io::Result<bool> {
     }
     let raw = read_regular_file_nofollow_bounded(
         &target.exclude_path,
-        SWARM_RULES_TARGET_MAX_BYTES,
+        crate::phase2::installer::MAX_CONFIG_FILE_BYTES,
         false,
     );
     let raw = match raw {
@@ -275,34 +274,66 @@ fn main_worktree_of(git_common_dir: &Path) -> MainWorktree {
     found
 }
 
+/// How long a cleanup waits for Git: for each answer, and for all of them together.
+#[derive(Clone, Copy)]
+pub(crate) struct GitWait {
+    each: Duration,
+    until: Option<Instant>,
+}
+
+impl GitWait {
+    pub(crate) const fn each(each: Duration) -> Self {
+        Self { each, until: None }
+    }
+
+    /// Ends the wait after `total`, counted from now. Every later answer is unclear.
+    pub(crate) fn within(self, total: Duration) -> Self {
+        Self {
+            until: Instant::now().checked_add(total),
+            ..self
+        }
+    }
+
+    fn left(self) -> Duration {
+        self.until.map_or(self.each, |until| {
+            self.each
+                .min(until.saturating_duration_since(Instant::now()))
+        })
+    }
+}
+
 /// Whether the exclusion hides `file`, in the worktree at `root`, for agy-fast: the file has the
 /// managed block and Git does not track it. The line may not hide a file of the user.
-fn needs_exclusion(root: &Path, file: &Path, git_wait: Duration) -> bool {
+fn needs_exclusion(root: &Path, file: &Path, git_wait: GitWait) -> bool {
     path_present_or_unreadable(file)
         && !is_file_of_user(file)
         && is_in_index(root, file, git_wait) != Some(true)
 }
 
+/// Whether the exclusion covers a file in a worktree. `gone_file` is the missing file of its record.
 pub(crate) fn has_live_worktree_using_exclude_entry(
     exclude_path: &Path,
     entry: &str,
-    git_wait: Duration,
+    gone_file: Option<&Path>,
+    git_wait: GitWait,
 ) -> bool {
-    has_worktree_file(exclude_path, entry, None, |root, file| {
+    let main = gone_file.and_then(main_worktree_for);
+    has_worktree_file(exclude_path, entry, main, |root, file| {
         needs_exclusion(root, file, git_wait)
     })
 }
 
-/// The root of the main worktree, if `file` is in it. The Git folder does not always name it, for
-/// example after `git init --separate-git-dir`.
-fn main_worktree_with(file: &Path) -> Option<PathBuf> {
-    resolve_git_repo_info_sync(file.parent()?)
-        .filter(|info| info.is_main_worktree)
-        .map(|info| info.repo_root)
+/// The root of the main worktree, from a `file` in it. The Git folder does not always name it, for
+/// example after `git init --separate-git-dir`. Without a known one, the folder of `file` takes its
+/// place, and only the linked worktrees count.
+fn main_worktree_for(file: &Path) -> Option<PathBuf> {
+    let dir = file.parent()?;
+    let main = resolve_git_repo_info_sync(dir).filter(|info| info.is_main_worktree);
+    Some(main.map_or_else(|| dir.to_path_buf(), |info| info.repo_root))
 }
 
-/// Whether another worktree needs the exclusion after the cleanup of `file`. The record of the other file, of this Gemini home or of
-/// another one, then removes the line. Without a known main worktree, only the linked ones count.
+/// Whether another worktree needs the exclusion after the cleanup of `file`. The record of the other
+/// file, of this Gemini home or of another one, then removes the line.
 ///
 /// A worktree on a volume that is away counts, because its file comes back with the volume. Its root
 /// is then missing, or an empty mount point without `.git`.
@@ -310,9 +341,9 @@ pub(crate) fn is_needed_after_cleanup(
     exclude_path: &Path,
     entry: &str,
     file: &Path,
-    git_wait: Duration,
+    git_wait: GitWait,
 ) -> bool {
-    let main = main_worktree_with(file).or_else(|| file.parent().map(Path::to_path_buf));
+    let main = main_worktree_for(file);
     let own = path_compare_key(&file.to_string_lossy());
     has_worktree_file(exclude_path, entry, main, |root, file| {
         path_compare_key(&file.to_string_lossy()) != own
@@ -449,7 +480,7 @@ pub(crate) fn managed_exclusion_of(
 
 /// Whether the repository around `file` tracks it. `None` when that is not clear, for example because
 /// Git is missing, refuses the repository or takes too long.
-pub(crate) fn is_tracked_by_git(file: &Path, git_wait: Duration) -> Option<bool> {
+pub(crate) fn is_tracked_by_git(file: &Path, git_wait: GitWait) -> Option<bool> {
     // Not `canonicalize_dir_sync`: it drops a space at the end, which is a valid part of a name.
     let dir = std::fs::canonicalize(file.parent()?).ok()?;
     let Some(info) = resolve_git_repo_info_sync(&dir) else {
@@ -477,8 +508,12 @@ fn is_file_of_user(path: &Path) -> bool {
 }
 
 /// Whether Git tracks `file` in the worktree at `root`. An exclusion does nothing for such a file.
-/// `None` when Git gives no clear answer within `wait`.
-fn is_in_index(root: &Path, file: &Path, wait: Duration) -> Option<bool> {
+/// `None` when Git gives no clear answer in time.
+fn is_in_index(root: &Path, file: &Path, git_wait: GitWait) -> Option<bool> {
+    let wait = git_wait.left();
+    if wait.is_zero() {
+        return None;
+    }
     let rel = file.strip_prefix(root).ok()?;
     // Git finds a tracked `gemini.md` for `GEMINI.md` where both names are the same file.
     let is_case_folded = cfg!(any(target_os = "windows", target_os = "macos"));
@@ -516,36 +551,47 @@ fn is_in_index(root: &Path, file: &Path, wait: Duration) -> Option<bool> {
     }
 }
 
+/// Runs Git in `dir` without the Git settings of the developer, and says whether it succeeded.
+#[cfg(test)]
+pub(crate) fn run_git_in(dir: &Path, args: &[&str]) -> std::io::Result<bool> {
+    let env = std::env::vars_os().filter(|(key, _)| {
+        !key.to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+    });
+    let mut git = Command::new("git");
+    git.current_dir(dir).env_clear().envs(env).args(args);
+    for home in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME"] {
+        git.env(home, dir);
+    }
+    Ok(git.env("GIT_CONFIG_NOSYSTEM", "1").status()?.success())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const WAIT: Duration = Duration::from_secs(10);
+    const WAIT: GitWait = GitWait::each(Duration::from_secs(10));
 
     #[cfg(unix)]
     #[test]
     fn git_is_asked_about_a_folder_whose_name_ends_with_a_space() -> std::io::Result<()> {
         let tmp = tempfile::tempdir()?;
-        let git = |args: &[&str]| {
-            let env = with_non_interactive_git_env(None)
-                .into_iter()
-                .filter(|(key, _)| !key.to_ascii_uppercase().starts_with("GIT_"));
-            Command::new("git")
-                .current_dir(tmp.path())
-                .env_clear()
-                .envs(env)
-                .args(args)
-                .status()
-        };
-        assert!(git(&["init", "-q"])?.success());
+        assert!(run_git_in(tmp.path(), &["init", "-q"])?);
         for dir in ["plugin", "plugin "] {
             std::fs::create_dir(tmp.path().join(dir))?;
             std::fs::write(tmp.path().join(dir).join("hooks.json"), "{}")?;
         }
-        assert!(git(&["add", "-f", "plugin /hooks.json"])?.success());
+        assert!(run_git_in(
+            tmp.path(),
+            &["add", "-f", "plugin /hooks.json"]
+        )?);
         let is_tracked = |file: &str| is_tracked_by_git(&tmp.path().join(file), WAIT);
         assert_eq!(is_tracked("plugin /hooks.json"), Some(true));
         assert_eq!(is_tracked("plugin/hooks.json"), Some(false));
+        let late = WAIT.within(Duration::ZERO);
+        let file = tmp.path().join("plugin /hooks.json");
+        assert_eq!(is_tracked_by_git(&file, late), None);
         Ok(())
     }
 
@@ -567,6 +613,7 @@ mod tests {
         assert!(!has_live_worktree_using_exclude_entry(
             &exclude,
             "/GEMINI.md",
+            None,
             WAIT
         ));
         let block = format!("{SWARM_RULES_START_MARKER}\ncli\n{SWARM_RULES_END_MARKER}\n");
@@ -574,6 +621,7 @@ mod tests {
         assert!(has_live_worktree_using_exclude_entry(
             &exclude,
             "/GEMINI.md",
+            None,
             WAIT
         ));
         // A bare repository has no main worktree.
@@ -581,6 +629,7 @@ mod tests {
         assert!(!has_live_worktree_using_exclude_entry(
             &exclude,
             "/GEMINI.md",
+            None,
             WAIT
         ));
         // Nothing says where the main worktree is: keep the exclusion.
@@ -588,6 +637,7 @@ mod tests {
         assert!(has_live_worktree_using_exclude_entry(
             &exclude,
             "/GEMINI.md",
+            None,
             WAIT
         ));
         Ok(())
