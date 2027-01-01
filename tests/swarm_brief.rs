@@ -138,7 +138,7 @@ fn a_session_adds_the_hook_that_an_older_version_did_not_install() -> TestResult
     let complete = read()?;
     assert!(complete["agy-fast-routing"]["PreToolUse"].is_array());
 
-    let start = || -> TestResult {
+    let start = |prompt: &str| -> TestResult {
         let bin = plugin
             .join("bin")
             .join(Path::new(BIN).file_name().ok_or("no name")?);
@@ -155,7 +155,11 @@ fn a_session_adds_the_hook_that_an_older_version_did_not_install() -> TestResult
             .stderr(Stdio::null())
             .spawn()?;
         if let Some(mut pipe) = child.stdin.take() {
-            pipe.write_all(json!({ "cwd": home }).to_string().as_bytes())?;
+            pipe.write_all(
+                json!({ "cwd": home, "lastUserInput": prompt })
+                    .to_string()
+                    .as_bytes(),
+            )?;
         }
         assert!(child.wait()?.success());
         Ok(())
@@ -166,13 +170,34 @@ fn a_session_adds_the_hook_that_an_older_version_did_not_install() -> TestResult
         .ok_or("no routing hook")?
         .remove("PreToolUse");
     fs::write(&path, old.to_string())?;
-    start()?;
+    start("/plan Review the change")?;
+    assert_eq!(read()?, old, "plan mode changes nothing");
+    start("Fix the bug")?;
     assert_eq!(read()?, complete);
 
+    // A team shares the plugin in its repository.
+    fs::write(&path, old.to_string())?;
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .current_dir(&home)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .args(args)
+            .status()
+    };
+    assert!(git(&["init", "-q"])?.success());
+    let file = ".gemini/config/plugins/agy-fast/hooks.json";
+    assert!(git(&["add", "-f", file])?.success());
+    start("Fix the bug")?;
+    assert_eq!(read()?, old, "Git tracks this file");
+
     // A file without the routing hook, or one that is not JSON, is for `agy-fast doctor`.
+    assert!(git(&["rm", "-q", "--cached", "-f", file])?.success());
     for text in ["{}", "not json"] {
         fs::write(&path, text)?;
-        start()?;
+        start("Fix the bug")?;
         assert_eq!(fs::read_to_string(&path)?, text);
     }
     Ok(())

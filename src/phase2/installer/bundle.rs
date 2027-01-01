@@ -4,6 +4,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
@@ -13,6 +14,7 @@ use super::{
     to_compare_path, write_file_atomically,
 };
 use crate::utils::fs_utils::{open_regular_file_sync, random_hex_bytes, resolve_path};
+use crate::utils::swarm_rules::is_tracked_by_git;
 
 const EMBEDDED_RULES_AGENTS_MD: &str = include_str!("../../../rules/AGENTS.md");
 const EMBEDDED_HOOKS_JSON: &[u8] = include_bytes!("../../../hooks.json");
@@ -113,7 +115,8 @@ pub fn has_routing_hook(hooks: &Map<String, Value>) -> bool {
 /// Adds the events that the `hooks.json` of an installed plugin does not run `routing-hook` on.
 ///
 /// The process that installs an update is still the old version. It writes the events that it knows,
-/// so the first session of the new version has to add the others.
+/// so the first session of the new version has to add the others. It leaves a file alone when Git
+/// tracks it or gives no clear answer: a team can share the plugin in its repository.
 pub(crate) fn add_missing_hook_events(plugin_dir: &Path) {
     let path = plugin_dir.join("hooks.json");
     let missing = || -> Option<Map<String, Value>> {
@@ -132,6 +135,7 @@ pub(crate) fn add_missing_hook_events(plugin_dir: &Path) {
     if missing().is_none()
         || config::copied_plugin_skip_reason(plugin_dir).is_some()
         || !lstat_safe(&path).is_some_and(|meta| meta.is_file())
+        || is_tracked_by_git(&path, Duration::from_secs(1)) != Some(false)
     {
         return;
     }

@@ -481,7 +481,9 @@ async fn run_session_start_with_read(
                 None,
                 crate::utils::spill::SPILL_TTL_MS,
             );
-            add_missing_hook_events(&updater_plugin_dir);
+            if !plan {
+                add_missing_hook_events(&updater_plugin_dir);
+            }
             let env = current_env();
             let settings = resolve_updater_settings(&env);
             let lazy = settings.tool_loading == crate::phase2::updater::ToolLoadingMode::Lazy;
